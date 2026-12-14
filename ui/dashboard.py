@@ -1,26 +1,19 @@
-"""Non-blocking Rich terminal dashboard for live 5-minute stock intelligence."""
+"""Native CustomTkinter desktop GUI with 5-minute updates and stock selector."""
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import threading
+import tkinter as tk
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import numpy as np
+import customtkinter as ctk
 import pandas as pd
-from rich import box
-from rich.console import Console, Group
-from rich.layout import Layout
-from rich.live import Live
-from rich.panel import Panel
-from rich.table import Table
-from rich.text import Text
 
 from data.storage import StorageManager
 from engines.sentiment_scorer import SentimentScorer, compute_decayed_sentiment_features
@@ -31,6 +24,21 @@ try:
     ET_ZONE: timezone | ZoneInfo = ZoneInfo("America/New_York")
 except ZoneInfoNotFoundError:
     ET_ZONE = timezone(timedelta(hours=-5))
+
+# Color palette (clean dark slate theme)
+BG_APP = "#0f172a"
+BG_CARD = "#1e293b"
+BG_ROW = "#263348"
+BORDER_SUBTLE = "#334155"
+TEXT_PRIMARY = "#f8fafc"
+TEXT_MUTED = "#94a3b8"
+ACCENT_CYAN = "#38bdf8"
+ACCENT_GREEN = "#22c55e"
+ACCENT_RED = "#ef4444"
+ACCENT_AMBER = "#f59e0b"
+ACCENT_PURPLE = "#a855f7"
+
+DEFAULT_QUICK_PICKS = ("NVDA", "AAPL", "MSFT", "TSLA", "AMD", "AMZN", "META", "GOOGL")
 
 
 def _utc_now() -> datetime:
@@ -77,66 +85,46 @@ def _fmt_age(ts: Any, now: Optional[datetime] = None) -> str:
     return f"{secs / 3600.0:.1f}h ago"
 
 
-def _prob_bar(prob: float, width: int = 20, style: str = "green") -> Text:
-    clamped = max(0.0, min(1.0, float(prob)))
-    filled = int(round(clamped * width))
-    empty = max(0, width - filled)
-    txt = Text()
-    txt.append("█" * filled, style=style)
-    txt.append("░" * empty, style="dim white")
-    txt.append(f" {clamped * 100.0:5.1f}%", style=f"bold {style}")
-    return txt
-
-
-def _bias_meter(bias: float, width: int = 20) -> Text:
-    """Render a centered -1.0 .. +1.0 gauge for Loop 1 macro_bias."""
-    clamped = max(-1.0, min(1.0, float(bias)))
-    half = width // 2
-    filled = int(round(abs(clamped) * half))
-
-    txt = Text()
-    if clamped < 0:
-        txt.append("░" * (half - filled), style="dim white")
-        txt.append("█" * filled, style="bold red")
-        txt.append("│", style="bold white")
-        txt.append("░" * half, style="dim white")
-        color = "red"
-    elif clamped > 0:
-        txt.append("░" * half, style="dim white")
-        txt.append("│", style="bold white")
-        txt.append("█" * filled, style="bold green")
-        txt.append("░" * (half - filled), style="dim white")
-        color = "green"
-    else:
-        txt.append("░" * half, style="dim white")
-        txt.append("│", style="bold white")
-        txt.append("░" * half, style="dim white")
-        color = "yellow"
-
-    txt.append(f" {clamped:+.2f}", style=f"bold {color}")
-    return txt
+def _next_5m_refresh_utc(
+    now: datetime,
+    interval_seconds: int = 300,
+    bar_buffer_seconds: int = 8,
+) -> datetime:
+    """Align next UI refresh to the 5-minute clock (+ buffer for bar close & inference)."""
+    if interval_seconds == 300:
+        floored = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
+        candidate = floored + timedelta(minutes=5, seconds=bar_buffer_seconds)
+        if candidate <= now:
+            candidate += timedelta(minutes=5)
+        return candidate
+    return now + timedelta(seconds=max(10, interval_seconds))
 
 
 @dataclass(slots=True)
 class DashboardConfig:
-    """Refresh cadence, display density, and PyCharm console rendering options."""
+    """Settings for the desktop GUI (keeps full compatibility with config.py)."""
 
+    # Retained fields from original config.py so zero edits are needed there
     refresh_per_second: float = 1.5
     storage_sync_seconds: float = 2.0
-    history_rows: int = 7
-    headline_rows: int = 6
-    log_buffer_size: int = 5
-    # False works more reliably inside PyCharm's emulated output console on Windows.
+    history_rows: int = 10
+    headline_rows: int = 10
+    log_buffer_size: int = 6
     use_alt_screen: bool = False
     intercept_root_logs: bool = True
 
+    # GUI-specific defaults
+    update_interval_seconds: int = 300       # 5-minute cadence
+    bar_close_buffer_seconds: int = 8        # Wait 8s past :00/:05 for LightGBM write
+    window_geometry: str = "1320x840"
+    quick_pick_symbols: tuple[str, ...] = DEFAULT_QUICK_PICKS
+
 
 @dataclass
-class _SymbolSnapshot:
+class _SymbolViewData:
     symbol: str
     latest_bar: Optional[dict[str, Any]] = None
     prev_close: Optional[float] = None
-    session_open: Optional[float] = None
     latest_prediction: Optional[dict[str, Any]] = None
     recent_predictions: list[dict[str, Any]] = field(default_factory=list)
     sentiment_features: dict[str, float] = field(default_factory=dict)
@@ -144,10 +132,11 @@ class _SymbolSnapshot:
     social_summary: list[dict[str, Any]] = field(default_factory=list)
     dossier: Optional[dict[str, Any]] = None
     last_shock: Optional[dict[str, Any]] = None
+    synced_at: Optional[datetime] = None
 
 
 class DashboardLogHandler(logging.Handler):
-    """Captures Python log records cleanly into the Rich footer ring buffer."""
+    """Forwards recent log messages into the GUI footer bar cleanly."""
 
     def __init__(self, target_deque: deque[tuple[str, str, str]], lock: threading.Lock) -> None:
         super().__init__(level=logging.INFO)
@@ -159,56 +148,88 @@ class DashboardLogHandler(logging.Handler):
             ts_str = datetime.fromtimestamp(record.created, tz=timezone.utc).astimezone(
                 ET_ZONE
             ).strftime("%H:%M:%S")
-            msg = record.getMessage()
-            # Keep single-line concise entries for the footer.
-            msg = " ".join(msg.split())[:130]
+            msg = " ".join(record.getMessage().split())[:150]
             with self._lock:
                 self._buf.append((ts_str, record.levelname, msg))
         except Exception:
             pass
 
 
-class LiveDashboard:
-    """Asyncio-friendly Rich terminal dashboard wired to StorageManager & engines."""
+class StockDashboardGUI:
+    """Thread-safe native CustomTkinter desktop dashboard.
+
+    Runs on the main thread (`run_blocking()`), while `TradingApp` runs its
+    asyncio event loop in a background thread. All external callbacks are
+    thread-safe and never touch Tkinter widgets off the main thread.
+    """
 
     def __init__(
         self,
-        storage: StorageManager,
+        storage: Optional[StorageManager],
         symbols: Sequence[str],
         config: Optional[DashboardConfig] = None,
         sentiment_scorer: Optional[SentimentScorer] = None,
+        on_select_symbol: Optional[Callable[[str], None]] = None,
+        on_manual_refresh: Optional[Callable[[str], None]] = None,
+        on_window_close: Optional[Callable[[], None]] = None,
     ) -> None:
-        self.storage = storage
-        self.symbols = sorted({s.upper() for s in symbols})
-        if not self.symbols:
-            raise ValueError("LiveDashboard requires at least one target symbol.")
-
+        self._storage = storage
+        self._sentiment_scorer = sentiment_scorer
         self.config = config or DashboardConfig()
-        self.sentiment_scorer = sentiment_scorer
-        self.active_symbol = self.symbols[0]
+        self._on_select_symbol = on_select_symbol
+        self._on_manual_refresh = on_manual_refresh
+        self._on_window_close = on_window_close
+
+        initial_syms = [s.strip().upper() for s in symbols if s and s.strip()]
+        if not initial_syms:
+            initial_syms = ["NVDA"]
+
+        self.active_symbol = initial_syms[0]
+        # Merge configured targets first, then quick-pick tickers without duplicates.
+        self._dropdown_symbols: list[str] = list(
+            dict.fromkeys(initial_syms + list(self.config.quick_pick_symbols))
+        )
 
         self._lock = threading.Lock()
-        self._stop_event = asyncio.Event()
-        self._started_at = _utc_now()
-        self._snapshots: dict[str, _SymbolSnapshot] = {
-            sym: _SymbolSnapshot(symbol=sym) for sym in self.symbols
-        }
-        self._log_lines: deque[tuple[str, str, str]] = deque(
-            maxlen=self.config.log_buffer_size
+        self._closed = False
+        self._fetch_in_progress = False
+        self._backend_ready = storage is not None
+        self._next_refresh_at = _next_5m_refresh_utc(
+            _utc_now(),
+            interval_seconds=self.config.update_interval_seconds,
+            bar_buffer_seconds=self.config.bar_close_buffer_seconds,
         )
+
+        self._shocks: dict[str, dict[str, Any]] = {}
         self._status_flags: dict[str, str] = {
             "Market": "INIT",
             "News": "INIT",
-            "LLM": "IDLE",
-            "Predictor": "READY",
+            "LLM": "INIT",
+            "Model": "INIT",
         }
+        self._log_lines: deque[tuple[str, str, str]] = deque(
+            maxlen=max(4, self.config.log_buffer_size)
+        )
         self._log_handler = DashboardLogHandler(self._log_lines, self._lock)
-        self._detached_handlers: list[logging.Handler] = []
-        self._console = Console(force_terminal=True)
+        self._root: Optional[ctk.CTk] = None
 
     # ------------------------------------------------------------------
-    # 1. Push Callbacks (Wired into MarketFeed, Sentiment, Dossier, Predictor)
+    # 1. Thread-Safe Hooks Called by `TradingApp` (Background Thread)
     # ------------------------------------------------------------------
+
+    def attach_backend(
+        self,
+        storage: StorageManager,
+        sentiment_scorer: Optional[SentimentScorer] = None,
+    ) -> None:
+        """Bind initialized StorageManager & SentimentScorer once startup finishes."""
+        with self._lock:
+            self._storage = storage
+            self._sentiment_scorer = sentiment_scorer
+            self._backend_ready = True
+            self._status_flags["Model"] = "READY"
+        self.add_event("Engines initialized — loading initial stock snapshot.")
+        self._schedule_on_main(lambda: self.trigger_refresh(reset_timer=True))
 
     def set_status(self, component: str, state: str) -> None:
         with self._lock:
@@ -217,216 +238,717 @@ class LiveDashboard:
     def add_event(self, message: str, level: str = "INFO") -> None:
         ts_str = _utc_now().astimezone(ET_ZONE).strftime("%H:%M:%S")
         with self._lock:
-            self._log_lines.append((ts_str, level.upper(), message[:130]))
+            self._log_lines.append((ts_str, level.upper(), message[:150]))
 
     def on_bar_close(self, symbol: str, bar_dict: dict[str, Any]) -> None:
-        sym = symbol.upper()
-        with self._lock:
-            snap = self._snapshots.get(sym)
-            if snap is None:
-                return
-            if snap.latest_bar is not None:
-                snap.prev_close = float(snap.latest_bar["close"])
-            snap.latest_bar = dict(bar_dict)
-            self._status_flags["Market"] = "LIVE"
+        self.set_status("Market", "LIVE")
+        if symbol.upper() == self.active_symbol:
+            # New 5m bar just landed; refresh right after predictor finishes.
+            self._schedule_on_main(lambda: self._schedule_delayed_refresh(delay_ms=2000))
 
     def on_prediction(self, symbol: str, prediction: dict[str, Any]) -> None:
-        sym = symbol.upper()
-        with self._lock:
-            snap = self._snapshots.get(sym)
-            if snap is None:
-                return
-            snap.latest_prediction = dict(prediction)
-            # Focus multi-ticker dashboard on any HIGH-confidence alert automatically.
-            if prediction.get("confidence_tier") == "HIGH":
-                self.active_symbol = sym
-            self._status_flags["Predictor"] = f"OK ({prediction.get('latency_ms', 0):.0f}ms)"
+        ms = float(prediction.get("latency_ms") or 0.0)
+        self.set_status("Model", f"OK ({ms:.0f}ms)")
+        if symbol.upper() == self.active_symbol:
+            self._schedule_on_main(lambda: self.trigger_refresh(reset_timer=True))
 
     def on_dossier_updated(self, symbol: str, snapshot: dict[str, Any]) -> None:
-        sym = symbol.upper()
-        with self._lock:
-            snap = self._snapshots.get(sym)
-            if snap is None:
-                return
-            snap.dossier = dict(snapshot)
-            self._status_flags["LLM"] = f"OK ({snapshot.get('elapsed_seconds', 0):.1f}s)"
+        sec = float(snapshot.get("elapsed_seconds") or 0.0)
+        self.set_status("LLM", f"OK ({sec:.1f}s)")
+        if symbol.upper() == self.active_symbol:
+            self._schedule_on_main(lambda: self.trigger_refresh(reset_timer=False))
 
     def on_sentiment_shock(self, symbol: str, shock_payload: dict[str, Any]) -> None:
         sym = symbol.upper()
         with self._lock:
-            snap = self._snapshots.get(sym)
-            if snap is None:
-                return
-            snap.last_shock = dict(shock_payload)
-            self.active_symbol = sym
+            self._shocks[sym] = dict(shock_payload)
             self._status_flags["News"] = "SHOCK"
+        if sym == self.active_symbol:
+            self._schedule_on_main(lambda: self.trigger_refresh(reset_timer=False))
+
+    def notify_symbol_loaded(self, symbol: str) -> None:
+        """Called by TradingApp once background warm-up for a newly selected stock finishes."""
+        sym = symbol.upper()
+        if sym == self.active_symbol:
+            self._schedule_on_main(lambda: self.trigger_refresh(reset_timer=False))
+
+    def request_close(self) -> None:
+        """Thread-safe programmatic close (e.g., on Ctrl+C from PyCharm)."""
+        self._schedule_on_main(self._handle_close)
+
+    def _schedule_on_main(self, fn: Callable[[], None]) -> None:
+        root = self._root
+        if root is None or self._closed:
+            return
+        try:
+            root.after(0, fn)
+        except tk.TclError:
+            pass
+
+    def _schedule_delayed_refresh(self, delay_ms: int = 2000) -> None:
+        root = self._root
+        if root is None or self._closed:
+            return
+        try:
+            root.after(delay_ms, lambda: self.trigger_refresh(reset_timer=True))
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------------
-    # 2. Periodic DuckDB State Pull (Runs via asyncio.to_thread)
+    # 2. GUI Window Construction (Main Thread Only)
     # ------------------------------------------------------------------
 
-    def _sync_from_storage_sync(self) -> None:
-        now = _utc_now()
-        for sym in self.symbols:
-            bars = self.storage.get_recent_bars(sym, limit=78)
-            preds_df = self.storage.get_recent_predictions(sym, limit=self.config.history_rows)
-            sent_df = self.storage.get_sentiment_window(sym, as_of=now, lookback_minutes=960)
-            social_df = self.storage.get_latest_social_metrics(sym, as_of=now, lookback_hours=24)
-            dossier = self.storage.get_latest_dossier(sym, as_of=now)
+    def _build_window(self) -> ctk.CTk:
+        ctk.set_appearance_mode("dark")
+        ctk.set_default_color_theme("blue")
 
-            if self.sentiment_scorer is not None:
-                sent_feats = self.sentiment_scorer.get_live_sentiment_features(sym, as_of=now)
+        root = ctk.CTk()
+        root.title("Local 5-Minute Stock Intelligence & RAG Trader")
+        root.geometry(self.config.window_geometry)
+        root.minsize(1060, 700)
+        root.configure(fg_color=BG_APP)
+        root.protocol("WM_DELETE_WINDOW", self._handle_close)
+        self._root = root
+
+        # Fonts
+        self._font_title = ctk.CTkFont(family="Segoe UI", size=18, weight="bold")
+        self._font_section = ctk.CTkFont(family="Segoe UI", size=14, weight="bold")
+        self._font_big_call = ctk.CTkFont(family="Segoe UI", size=24, weight="bold")
+        self._font_price = ctk.CTkFont(family="Segoe UI", size=22, weight="bold")
+        self._font_body = ctk.CTkFont(family="Segoe UI", size=13)
+        self._font_body_bold = ctk.CTkFont(family="Segoe UI", size=13, weight="bold")
+        self._font_small = ctk.CTkFont(family="Segoe UI", size=11)
+        self._font_mono = ctk.CTkFont(family="Consolas", size=12)
+
+        # Grid weights for root window
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(1, weight=1)
+
+        # === TOP CONTROL BAR ===
+        top = ctk.CTkFrame(root, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
+        top.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
+        top.grid_columnconfigure(4, weight=1)
+
+        ctk.CTkLabel(
+            top,
+            text="STOCK:",
+            font=self._font_body_bold,
+            text_color=ACCENT_CYAN,
+        ).grid(row=0, column=0, padx=(14, 6), pady=10)
+
+        self._symbol_var = tk.StringVar(value=self.active_symbol)
+        self._symbol_combo = ctk.CTkComboBox(
+            top,
+            values=self._dropdown_symbols,
+            variable=self._symbol_var,
+            width=130,
+            font=self._font_body_bold,
+            command=self._on_combo_selected,
+        )
+        self._symbol_combo.grid(row=0, column=1, padx=(0, 8), pady=10)
+        self._symbol_combo.bind("<Return>", lambda _e: self._on_load_clicked())
+
+        self._load_btn = ctk.CTkButton(
+            top,
+            text="Load Stock",
+            width=105,
+            font=self._font_body_bold,
+            fg_color="#0284c7",
+            hover_color="#0369a1",
+            command=self._on_load_clicked,
+        )
+        self._load_btn.grid(row=0, column=2, padx=(0, 8), pady=10)
+
+        self._refresh_btn = ctk.CTkButton(
+            top,
+            text="Refresh Now",
+            width=110,
+            font=self._font_body,
+            fg_color="#334155",
+            hover_color="#475569",
+            command=self._on_refresh_clicked,
+        )
+        self._refresh_btn.grid(row=0, column=3, padx=(0, 12), pady=10)
+
+        # Status pills container
+        self._status_bar_label = ctk.CTkLabel(
+            top,
+            text="Market: INIT  |  News: INIT  |  LLM: INIT  |  Model: INIT",
+            font=self._font_small,
+            text_color=TEXT_MUTED,
+        )
+        self._status_bar_label.grid(row=0, column=4, sticky="w", padx=6, pady=10)
+
+        # Clock + 5-minute countdown
+        self._countdown_label = ctk.CTkLabel(
+            top,
+            text="Next 5m update: --:--  |  --:-- ET",
+            font=self._font_body_bold,
+            text_color=ACCENT_CYAN,
+        )
+        self._countdown_label.grid(row=0, column=5, padx=(8, 14), pady=10)
+
+        # === MAIN 2-COLUMN BODY ===
+        body = ctk.CTkFrame(root, fg_color="transparent")
+        body.grid(row=1, column=0, sticky="nsew", padx=12, pady=0)
+        body.grid_columnconfigure(0, weight=1, uniform="col")
+        body.grid_columnconfigure(1, weight=1, uniform="col")
+        body.grid_rowconfigure(0, weight=1)
+
+        left_col = ctk.CTkFrame(body, fg_color="transparent")
+        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        left_col.grid_columnconfigure(0, weight=1)
+        left_col.grid_rowconfigure(2, weight=1)
+
+        right_col = ctk.CTkFrame(body, fg_color="transparent")
+        right_col.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        right_col.grid_columnconfigure(0, weight=1)
+        right_col.grid_rowconfigure(0, weight=3)
+        right_col.grid_rowconfigure(1, weight=2)
+
+        # --- LEFT TOP: 5-Minute Direction Prediction Card ---
+        self._build_prediction_card(left_col)
+
+        # --- LEFT MIDDLE: Intraday Price & Sentiment Velocity Card ---
+        self._build_market_sentiment_card(left_col)
+
+        # --- LEFT BOTTOM: Recent 5-Minute Forecast History ---
+        self._build_history_card(left_col)
+
+        # --- RIGHT TOP: Loop 1 Company Dossier Card ---
+        self._build_dossier_card(right_col)
+
+        # --- RIGHT BOTTOM: Live Scored Headlines Card ---
+        self._build_headlines_card(right_col)
+
+        # === FOOTER STATUS BAR ===
+        footer = ctk.CTkFrame(root, fg_color=BG_CARD, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE)
+        footer.grid(row=2, column=0, sticky="ew", padx=12, pady=(8, 12))
+        footer.grid_columnconfigure(0, weight=1)
+
+        self._footer_log_label = ctk.CTkLabel(
+            footer,
+            text="Starting engines and warming up market & company feeds...",
+            font=self._font_small,
+            text_color=TEXT_MUTED,
+            anchor="w",
+        )
+        self._footer_log_label.grid(row=0, column=0, sticky="ew", padx=12, pady=6)
+
+        self._last_updated_label = ctk.CTkLabel(
+            footer,
+            text="Last UI sync: pending",
+            font=self._font_small,
+            text_color=TEXT_MUTED,
+            anchor="e",
+        )
+        self._last_updated_label.grid(row=0, column=1, sticky="e", padx=12, pady=6)
+
+        return root
+
+    def _build_prediction_card(self, parent: ctk.CTkFrame) -> None:
+        card = ctk.CTkFrame(parent, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
+        card.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        card.grid_columnconfigure(0, weight=1)
+
+        hdr = ctk.CTkFrame(card, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        hdr.grid_columnconfigure(0, weight=1)
+
+        self._pred_title = ctk.CTkLabel(
+            hdr,
+            text=f"5-Minute Direction Forecast ({self.active_symbol})",
+            font=self._font_section,
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        )
+        self._pred_title.grid(row=0, column=0, sticky="w")
+
+        self._pred_bar_meta = ctk.CTkLabel(
+            hdr,
+            text="Bar: --:--",
+            font=self._font_small,
+            text_color=TEXT_MUTED,
+            anchor="e",
+        )
+        self._pred_bar_meta.grid(row=0, column=1, sticky="e")
+
+        # Main callout badge row
+        callout = ctk.CTkFrame(card, fg_color=BG_ROW, corner_radius=8)
+        callout.grid(row=1, column=0, sticky="ew", padx=14, pady=6)
+        callout.grid_columnconfigure(1, weight=1)
+
+        self._call_badge = ctk.CTkLabel(
+            callout,
+            text="  WAIT  ",
+            font=self._font_big_call,
+            fg_color="#334155",
+            text_color=TEXT_PRIMARY,
+            corner_radius=6,
+            width=120,
+            height=42,
+        )
+        self._call_badge.grid(row=0, column=0, padx=10, pady=10)
+
+        tier_box = ctk.CTkFrame(callout, fg_color="transparent")
+        tier_box.grid(row=0, column=1, sticky="w", padx=6, pady=8)
+
+        self._tier_label = ctk.CTkLabel(
+            tier_box,
+            text="Confidence: Initializing...",
+            font=self._font_body_bold,
+            text_color=ACCENT_AMBER,
+            anchor="w",
+        )
+        self._tier_label.pack(anchor="w")
+
+        self._driver_label = ctk.CTkLabel(
+            tier_box,
+            text="Top Drivers: Waiting for bar close / trained model",
+            font=self._font_small,
+            text_color=TEXT_MUTED,
+            anchor="w",
+        )
+        self._driver_label.pack(anchor="w", pady=(2, 0))
+
+        # Probability bars
+        probs_frame = ctk.CTkFrame(card, fg_color="transparent")
+        probs_frame.grid(row=2, column=0, sticky="ew", padx=14, pady=(4, 10))
+        probs_frame.grid_columnconfigure(1, weight=1)
+
+        self._prob_bars: dict[str, ctk.CTkProgressBar] = {}
+        self._prob_pct_labels: dict[str, ctk.CTkLabel] = {}
+
+        specs = [
+            ("UP", "P(UP)", ACCENT_GREEN),
+            ("FLAT", "P(FLAT)", ACCENT_AMBER),
+            ("DOWN", "P(DOWN)", ACCENT_RED),
+        ]
+        for idx, (key, lbl_text, color) in enumerate(specs):
+            ctk.CTkLabel(
+                probs_frame,
+                text=lbl_text,
+                font=self._font_body_bold,
+                text_color=color,
+                width=65,
+                anchor="w",
+            ).grid(row=idx, column=0, pady=3, sticky="w")
+
+            bar = ctk.CTkProgressBar(
+                probs_frame,
+                height=14,
+                corner_radius=6,
+                fg_color="#0f172a",
+                progress_color=color,
+            )
+            bar.set(0.0)
+            bar.grid(row=idx, column=1, sticky="ew", padx=8, pady=3)
+            self._prob_bars[key] = bar
+
+            pct = ctk.CTkLabel(
+                probs_frame,
+                text="  0.0%",
+                font=self._font_mono,
+                text_color=TEXT_PRIMARY,
+                width=55,
+                anchor="e",
+            )
+            pct.grid(row=idx, column=2, pady=3, sticky="e")
+            self._prob_pct_labels[key] = pct
+
+    def _build_market_sentiment_card(self, parent: ctk.CTkFrame) -> None:
+        card = ctk.CTkFrame(parent, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
+        card.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        card.grid_columnconfigure(0, weight=1)
+        card.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            card,
+            text="Intraday Price & Sentiment Velocity",
+            font=self._font_section,
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 6))
+
+        # Left metrics: Price / VWAP / Volume
+        left_box = ctk.CTkFrame(card, fg_color=BG_ROW, corner_radius=8)
+        left_box.grid(row=1, column=0, sticky="nsew", padx=(14, 6), pady=(0, 12))
+
+        self._price_label = ctk.CTkLabel(
+            left_box,
+            text="$---.-- (--)",
+            font=self._font_price,
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        )
+        self._price_label.pack(anchor="w", padx=12, pady=(10, 4))
+
+        self._mkt_details_label = ctk.CTkLabel(
+            left_box,
+            text="5m Range: --\nBar VWAP: --\n5m Volume: --\nLast Bar: --",
+            font=self._font_small,
+            text_color=TEXT_MUTED,
+            justify="left",
+            anchor="w",
+        )
+        self._mkt_details_label.pack(anchor="w", padx=12, pady=(0, 10))
+
+        # Right metrics: Decayed Sentiment Velocity + Social
+        right_box = ctk.CTkFrame(card, fg_color=BG_ROW, corner_radius=8)
+        right_box.grid(row=1, column=1, sticky="nsew", padx=(6, 14), pady=(0, 12))
+
+        self._sent_headline_stat = ctk.CTkLabel(
+            right_box,
+            text="15m Sent: +0.000",
+            font=self._font_body_bold,
+            text_color=ACCENT_CYAN,
+            anchor="w",
+        )
+        self._sent_headline_stat.pack(anchor="w", padx=12, pady=(10, 4))
+
+        self._sent_details_label = ctk.CTkLabel(
+            right_box,
+            text="60m / 240m: -- / --\nVelocity (15-60): --\n1h News Vol: --\nReddit Mentions: --",
+            font=self._font_small,
+            text_color=TEXT_MUTED,
+            justify="left",
+            anchor="w",
+        )
+        self._sent_details_label.pack(anchor="w", padx=12, pady=(0, 10))
+
+    def _build_history_card(self, parent: ctk.CTkFrame) -> None:
+        card = ctk.CTkFrame(parent, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
+        card.grid(row=2, column=0, sticky="nsew")
+        card.grid_columnconfigure(0, weight=1)
+        card.grid_rowconfigure(2, weight=1)
+
+        ctk.CTkLabel(
+            card,
+            text="Recent 5-Minute Forecasts",
+            font=self._font_section,
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+
+        # Table header
+        hdr = ctk.CTkLabel(
+            card,
+            text=f"{'Bar ET':<9} {'Call':<5} {'Tier':<9} {'Up / Flat / Down':<19} Top Driver",
+            font=self._font_mono,
+            text_color=TEXT_MUTED,
+            anchor="w",
+        )
+        hdr.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 2))
+
+        self._history_scroll = ctk.CTkScrollableFrame(card, fg_color=BG_APP, corner_radius=6)
+        self._history_scroll.grid(row=2, column=0, sticky="nsew", padx=12, pady=(2, 12))
+        self._history_scroll.grid_columnconfigure(0, weight=1)
+
+    def _build_dossier_card(self, parent: ctk.CTkFrame) -> None:
+        card = ctk.CTkFrame(parent, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
+        card.grid(row=0, column=0, sticky="nsew", pady=(0, 8))
+        card.grid_columnconfigure(0, weight=1)
+        card.grid_rowconfigure(2, weight=1)
+
+        hdr = ctk.CTkFrame(card, fg_color="transparent")
+        hdr.grid(row=0, column=0, sticky="ew", padx=14, pady=(10, 4))
+        hdr.grid_columnconfigure(0, weight=1)
+
+        self._dossier_title = ctk.CTkLabel(
+            hdr,
+            text=f"Company Summary & Catalysts ({self.active_symbol})",
+            font=self._font_section,
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        )
+        self._dossier_title.grid(row=0, column=0, sticky="w")
+
+        self._dossier_meta = ctk.CTkLabel(
+            hdr,
+            text="Pending LLM briefing...",
+            font=self._font_small,
+            text_color=TEXT_MUTED,
+            anchor="e",
+        )
+        self._dossier_meta.grid(row=0, column=1, sticky="e")
+
+        # Macro bias bar
+        bias_row = ctk.CTkFrame(card, fg_color=BG_ROW, corner_radius=6)
+        bias_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 6))
+        bias_row.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            bias_row,
+            text="Macro / News Bias:",
+            font=self._font_body_bold,
+            text_color=TEXT_PRIMARY,
+        ).grid(row=0, column=0, padx=(10, 8), pady=6)
+
+        self._bias_bar = ctk.CTkProgressBar(
+            bias_row,
+            height=12,
+            corner_radius=6,
+            fg_color="#0f172a",
+            progress_color=ACCENT_AMBER,
+        )
+        self._bias_bar.set(0.5)
+        self._bias_bar.grid(row=0, column=1, sticky="ew", padx=6, pady=6)
+
+        self._bias_val_label = ctk.CTkLabel(
+            bias_row,
+            text=" +0.00 ",
+            font=self._font_mono,
+            text_color=ACCENT_AMBER,
+            width=64,
+        )
+        self._bias_val_label.grid(row=0, column=2, padx=(4, 10), pady=6)
+
+        # Scrollable summary + catalysts + risks
+        self._dossier_scroll = ctk.CTkScrollableFrame(card, fg_color=BG_APP, corner_radius=6)
+        self._dossier_scroll.grid(row=2, column=0, sticky="nsew", padx=12, pady=(2, 12))
+        self._dossier_scroll.grid_columnconfigure(0, weight=1)
+
+        self._dossier_summary_label = ctk.CTkLabel(
+            self._dossier_scroll,
+            text="Waiting for Loop 1 (SEC filings + news + Ollama) to synthesize the company dossier...",
+            font=self._font_body,
+            text_color=TEXT_MUTED,
+            justify="left",
+            anchor="nw",
+            wraplength=540,
+        )
+        self._dossier_summary_label.grid(row=0, column=0, sticky="ew", padx=10, pady=(10, 8))
+
+        self._catalysts_frame = ctk.CTkFrame(self._dossier_scroll, fg_color="transparent")
+        self._catalysts_frame.grid(row=1, column=0, sticky="ew", padx=10, pady=(4, 6))
+
+        self._risks_frame = ctk.CTkFrame(self._dossier_scroll, fg_color="transparent")
+        self._risks_frame.grid(row=2, column=0, sticky="ew", padx=10, pady=(4, 10))
+
+    def _build_headlines_card(self, parent: ctk.CTkFrame) -> None:
+        card = ctk.CTkFrame(parent, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
+        card.grid(row=1, column=0, sticky="nsew")
+        card.grid_columnconfigure(0, weight=1)
+        card.grid_rowconfigure(2, weight=1)
+
+        ctk.CTkLabel(
+            card,
+            text="Live News & Sentiment Feed (FinSense-ModernBERT)",
+            font=self._font_section,
+            text_color=TEXT_PRIMARY,
+            anchor="w",
+        ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+
+        self._shock_banner = ctk.CTkLabel(
+            card,
+            text="",
+            font=self._font_small,
+            fg_color="#581c87",
+            text_color="#f5d0fe",
+            corner_radius=6,
+            anchor="w",
+            padx=10,
+        )
+        # Hidden until a shock triggers
+
+        self._headlines_scroll = ctk.CTkScrollableFrame(card, fg_color=BG_APP, corner_radius=6)
+        self._headlines_scroll.grid(row=2, column=0, sticky="nsew", padx=12, pady=(4, 12))
+        self._headlines_scroll.grid_columnconfigure(0, weight=1)
+
+    # ------------------------------------------------------------------
+    # 3. User Actions (Stock Selection & Manual Refresh)
+    # ------------------------------------------------------------------
+
+    def _on_combo_selected(self, choice: str) -> None:
+        self._switch_symbol(choice)
+
+    def _on_load_clicked(self) -> None:
+        self._switch_symbol(self._symbol_var.get())
+
+    def _switch_symbol(self, raw_symbol: str) -> None:
+        sym = "".join(ch for ch in raw_symbol.strip().upper() if ch.isalnum() or ch in (".", "-"))
+        if not sym:
+            return
+
+        self.active_symbol = sym
+        self._symbol_var.set(sym)
+
+        if sym not in self._dropdown_symbols:
+            self._dropdown_symbols.insert(0, sym)
+            self._symbol_combo.configure(values=self._dropdown_symbols)
+
+        self._pred_title.configure(text=f"5-Minute Direction Forecast ({sym})")
+        self._dossier_title.configure(text=f"Company Summary & Catalysts ({sym})")
+        self.add_event(f"Selected {sym} — loading data and refreshing view...")
+
+        if self._on_select_symbol is not None:
+            try:
+                self._on_select_symbol(sym)
+            except Exception as exc:
+                self.add_event(f"Error switching to {sym}: {exc}", level="ERROR")
+
+        self.trigger_refresh(reset_timer=True)
+
+    def _on_refresh_clicked(self) -> None:
+        self.add_event(f"Manual refresh requested for {self.active_symbol}.")
+        if self._on_manual_refresh is not None:
+            try:
+                self._on_manual_refresh(self.active_symbol)
+            except Exception as exc:
+                self.add_event(f"Manual backend refresh error: {exc}", level="WARNING")
+        self.trigger_refresh(reset_timer=True)
+
+    # ------------------------------------------------------------------
+    # 4. Non-Blocking DuckDB Fetch & 5-Minute Clock Loop
+    # ------------------------------------------------------------------
+
+    def trigger_refresh(self, reset_timer: bool = False) -> None:
+        """Fetch latest data for `active_symbol` off the UI thread and redraw cards."""
+        if self._closed:
+            return
+
+        if reset_timer:
+            self._next_refresh_at = _next_5m_refresh_utc(
+                _utc_now(),
+                interval_seconds=self.config.update_interval_seconds,
+                bar_buffer_seconds=self.config.bar_close_buffer_seconds,
+            )
+
+        with self._lock:
+            if not self._backend_ready or self._storage is None or self._fetch_in_progress:
+                return
+            self._fetch_in_progress = True
+            sym = self.active_symbol
+
+        threading.Thread(
+            target=self._fetch_snapshot_worker,
+            args=(sym,),
+            name=f"gui_fetch_{sym}",
+            daemon=True,
+        ).start()
+
+    def _fetch_snapshot_worker(self, symbol: str) -> None:
+        try:
+            with self._lock:
+                storage = self._storage
+                scorer = self._sentiment_scorer
+                last_shock = self._shocks.get(symbol)
+
+            if storage is None:
+                return
+
+            now = _utc_now()
+            bars = storage.get_recent_bars(symbol, limit=78)
+            preds_df = storage.get_recent_predictions(symbol, limit=self.config.history_rows)
+            sent_df = storage.get_sentiment_window(symbol, as_of=now, lookback_minutes=960)
+            social_df = storage.get_latest_social_metrics(symbol, as_of=now, lookback_hours=24)
+            dossier = storage.get_latest_dossier(symbol, as_of=now)
+
+            if scorer is not None:
+                sent_feats = scorer.get_live_sentiment_features(symbol, as_of=now)
             else:
                 sent_feats = compute_decayed_sentiment_features(sent_df, as_of=now)
 
             latest_bar: Optional[dict[str, Any]] = None
             prev_close: Optional[float] = None
-            session_open: Optional[float] = None
             if not bars.empty:
                 latest_bar = bars.iloc[-1].to_dict()
-                session_open = float(bars.iloc[0]["open"])
                 if len(bars) >= 2:
                     prev_close = float(bars.iloc[-2]["close"])
 
             recent_preds = preds_df.to_dict(orient="records") if not preds_df.empty else []
+            recent_headlines = (
+                sent_df.tail(self.config.headline_rows).iloc[::-1].to_dict(orient="records")
+                if not sent_df.empty
+                else []
+            )
+            social_summary = (
+                social_df.groupby("source", as_index=False).last().to_dict(orient="records")
+                if not social_df.empty
+                else []
+            )
 
-            recent_headlines: list[dict[str, Any]] = []
-            if not sent_df.empty:
-                tail = sent_df.tail(self.config.headline_rows).iloc[::-1]
-                recent_headlines = tail.to_dict(orient="records")
-
-            social_summary: list[dict[str, Any]] = []
-            if not social_df.empty:
-                latest_social = social_df.groupby("source", as_index=False).last()
-                social_summary = latest_social.to_dict(orient="records")
-
+            view = _SymbolViewData(
+                symbol=symbol,
+                latest_bar=latest_bar,
+                prev_close=prev_close,
+                latest_prediction=recent_preds[0] if recent_preds else None,
+                recent_predictions=recent_preds,
+                sentiment_features=sent_feats,
+                recent_headlines=recent_headlines,
+                social_summary=social_summary,
+                dossier=dossier,
+                last_shock=last_shock,
+                synced_at=now,
+            )
+            self._schedule_on_main(lambda v=view: self._apply_view(v))
+        except Exception as exc:
+            self.add_event(f"UI refresh error for {symbol}: {exc}", level="WARNING")
+        finally:
             with self._lock:
-                snap = self._snapshots[sym]
-                if latest_bar is not None:
-                    snap.latest_bar = latest_bar
-                    snap.prev_close = prev_close
-                    snap.session_open = session_open
-                if recent_preds:
-                    snap.recent_predictions = recent_preds
-                    if snap.latest_prediction is None:
-                        snap.latest_prediction = recent_preds[0]
-                snap.sentiment_features = sent_feats
-                snap.recent_headlines = recent_headlines
-                snap.social_summary = social_summary
-                if dossier is not None:
-                    snap.dossier = dossier
+                self._fetch_in_progress = False
 
-    # ------------------------------------------------------------------
-    # 3. Rich Layout & Panel Builders
-    # ------------------------------------------------------------------
+    def _apply_view(self, view: _SymbolViewData) -> None:
+        """Render fetched DuckDB snapshot into all widgets (main thread only)."""
+        if self._closed or view.symbol != self.active_symbol:
+            return
 
-    def _build_header(self, snap: _SymbolSnapshot, now: datetime) -> Panel:
-        uptime_mins = int((now - self._started_at).total_seconds() // 60)
-        et_clock = now.astimezone(ET_ZONE).strftime("%Y-%m-%d %H:%M:%S ET")
+        now = _utc_now()
+        self._pred_title.configure(text=f"5-Minute Direction Forecast ({view.symbol})")
+        self._dossier_title.configure(text=f"Company Summary & Catalysts ({view.symbol})")
 
-        title_line = Text()
-        title_line.append(" LOCAL 5M QUANT + RAG TERMINAL ", style="bold black on bright_cyan")
-        title_line.append(f"  Focus: ", style="dim")
-        title_line.append(f"{snap.symbol}", style="bold bright_white")
-
-        if len(self.symbols) > 1:
-            others = [s for s in self.symbols if s != snap.symbol]
-            title_line.append(f"  (Watchlist: {', '.join(others)})", style="dim")
-
-        title_line.append("   │   ", style="dim")
-        for comp, state in self._status_flags.items():
-            color = "green" if any(k in state for k in ("LIVE", "OK", "READY")) else (
-                "bold magenta" if "SHOCK" in state else "yellow"
-            )
-            title_line.append(f"{comp}:", style="dim")
-            title_line.append(f"{state} ", style=color)
-
-        title_line.append(f"  │  {et_clock}  (up {uptime_mins}m)", style="cyan")
-        return Panel(title_line, box=box.ROUNDED, border_style="bright_cyan", padding=(0, 1))
-
-    def _build_prediction_panel(self, snap: _SymbolSnapshot, now: datetime) -> Panel:
-        pred = snap.latest_prediction
+        # --- 1. Prediction Card ---
+        pred = view.latest_prediction
         if pred is None:
-            body = Text(
-                "Waiting for first 5-minute bar close and trained model prediction...\n"
-                "Run `pipeline/train_model.py` if no model artifact exists in `models/`.",
-                style="dim italic",
+            self._call_badge.configure(text="  WAIT  ", fg_color="#334155", text_color=TEXT_PRIMARY)
+            self._tier_label.configure(
+                text=f"No 5m prediction for {view.symbol} yet",
+                text_color=ACCENT_AMBER,
             )
-            return Panel(
-                body,
-                title=f"[bold]5-Minute Direction Signal ({snap.symbol})[/bold]",
-                border_style="blue",
-                box=box.ROUNDED,
+            self._driver_label.configure(
+                text=f"Train with `pipeline/train_model.py --symbols {view.symbol}` or wait for next 5m bar."
+            )
+            self._pred_bar_meta.configure(text="Bar: pending")
+            for k in ("UP", "FLAT", "DOWN"):
+                self._prob_bars[k].set(0.0)
+                self._prob_pct_labels[k].configure(text="  0.0%")
+        else:
+            cls = str(pred.get("predicted_class", "FLAT")).upper()
+            tier = str(pred.get("confidence_tier", "LOW")).upper()
+            p_up = float(pred.get("p_up", 0.0))
+            p_flat = float(pred.get("p_flat", 0.0))
+            p_down = float(pred.get("p_down", 0.0))
+
+            badge_bg = {
+                "UP": "#15803d",
+                "DOWN": "#b91c1c",
+                "FLAT": "#a16207",
+            }.get(cls, "#334155")
+            tier_color = {
+                "HIGH": ACCENT_GREEN,
+                "MODERATE": ACCENT_CYAN,
+                "LOW": ACCENT_AMBER,
+            }.get(tier, TEXT_MUTED)
+
+            self._call_badge.configure(text=f"  {cls}  ", fg_color=badge_bg, text_color="#ffffff")
+            tier_text = f"Confidence: {tier}" + (" (No-Trade Zone)" if tier == "LOW" else "")
+            self._tier_label.configure(text=tier_text, text_color=tier_color)
+            self._driver_label.configure(
+                text=f"Top Drivers: {pred.get('top_driver') or 'n/a'}  |  Model: {pred.get('model_version', 'n/a')}"
+            )
+            self._pred_bar_meta.configure(
+                text=f"Bar: {_fmt_et(pred.get('bar_ts'))} ({_fmt_age(pred.get('predicted_at'), now)})"
             )
 
-        cls = str(pred.get("predicted_class", "FLAT")).upper()
-        tier = str(pred.get("confidence_tier", "LOW")).upper()
-        p_up = float(pred.get("p_up", 0.0))
-        p_flat = float(pred.get("p_flat", 0.0))
-        p_down = float(pred.get("p_down", 0.0))
+            self._prob_bars["UP"].set(max(0.0, min(1.0, p_up)))
+            self._prob_bars["FLAT"].set(max(0.0, min(1.0, p_flat)))
+            self._prob_bars["DOWN"].set(max(0.0, min(1.0, p_down)))
+            self._prob_pct_labels["UP"].configure(text=f"{p_up * 100.0:5.1f}%")
+            self._prob_pct_labels["FLAT"].configure(text=f"{p_flat * 100.0:5.1f}%")
+            self._prob_pct_labels["DOWN"].configure(text=f"{p_down * 100.0:5.1f}%")
 
-        cls_style = {
-            "UP": "bold black on bright_green",
-            "DOWN": "bold white on red",
-            "FLAT": "bold black on yellow",
-        }.get(cls, "bold white on blue")
-
-        tier_style = {
-            "HIGH": "bold bright_green",
-            "MODERATE": "bold cyan",
-            "LOW": "dim yellow",
-        }.get(tier, "white")
-
-        border_color = (
-            "bright_green" if (cls == "UP" and tier != "LOW") else (
-                "red" if (cls == "DOWN" and tier != "LOW") else "yellow"
-            )
-        )
-
-        banner = Text()
-        banner.append(f"  {cls}  ", style=cls_style)
-        banner.append("   Confidence: ", style="dim")
-        tier_label = f"{tier} (NO-TRADE ZONE)" if tier == "LOW" else tier
-        banner.append(tier_label, style=tier_style)
-        banner.append(
-            f"   │   Bar: {_fmt_et(pred.get('bar_ts'))} ({_fmt_age(pred.get('predicted_at'), now)})",
-            style="dim",
-        )
-
-        prob_tbl = Table.grid(padding=(0, 1))
-        prob_tbl.add_column(width=8)
-        prob_tbl.add_column()
-        prob_tbl.add_row(Text("P(UP)", style="bold green"), _prob_bar(p_up, width=22, style="green"))
-        prob_tbl.add_row(Text("P(FLAT)", style="bold yellow"), _prob_bar(p_flat, width=22, style="yellow"))
-        prob_tbl.add_row(Text("P(DOWN)", style="bold red"), _prob_bar(p_down, width=22, style="red"))
-
-        meta = Text()
-        meta.append("Top Drivers: ", style="bold white")
-        meta.append(str(pred.get("top_driver") or "n/a"), style="bright_cyan")
-        meta.append(f"\nModel: ", style="dim")
-        meta.append(str(pred.get("model_version") or "unknown"), style="dim white")
-        if pred.get("latency_ms") is not None:
-            meta.append(f"  │  Inference: {float(pred['latency_ms']):.1f} ms", style="dim")
-
-        return Panel(
-            Group(banner, Text(""), prob_tbl, Text(""), meta),
-            title=f"[bold]5-Minute Direction Signal ({snap.symbol})[/bold]",
-            border_style=border_color,
-            box=box.ROUNDED,
-            padding=(0, 1),
-        )
-
-    def _build_market_and_sentiment_panel(self, snap: _SymbolSnapshot) -> Panel:
-        grid = Table.grid(expand=True, padding=(0, 2))
-        grid.add_column(ratio=1)
-        grid.add_column(ratio=1)
-
-        # Left sub-table: Intraday 5m Price & VWAP
-        mkt_tbl = Table(box=None, show_header=False, padding=(0, 1))
-        mkt_tbl.add_column(style="dim", width=15)
-        mkt_tbl.add_column(justify="right")
-
-        bar = snap.latest_bar
+        # --- 2. Market & Sentiment Card ---
+        bar = view.latest_bar
         if bar is not None:
             close_px = float(bar["close"])
             open_px = float(bar["open"])
@@ -436,33 +958,32 @@ class LiveDashboard:
             vwap_raw = bar.get("vwap")
             vwap = float(vwap_raw) if vwap_raw is not None and pd.notna(vwap_raw) else None
 
-            ref_prev = snap.prev_close if snap.prev_close and snap.prev_close > 0 else open_px
+            ref_prev = view.prev_close if (view.prev_close and view.prev_close > 0) else open_px
             chg_pct = ((close_px - ref_prev) / ref_prev * 100.0) if ref_prev > 0 else 0.0
-            chg_style = "bold green" if chg_pct >= 0 else "bold red"
+            p_color = ACCENT_GREEN if chg_pct >= 0 else ACCENT_RED
+            self._price_label.configure(text=f"${close_px:,.2f}  ({chg_pct:+.2f}%)", text_color=p_color)
 
-            mkt_tbl.add_row("Last Close", Text(f"${close_px:,.2f} ({chg_pct:+.2f}%)", style=chg_style))
-            mkt_tbl.add_row("5m Range", f"${low_px:,.2f} - ${high_px:,.2f}")
             if vwap and vwap > 0:
-                vwap_diff = (close_px - vwap) / vwap * 100.0
-                v_style = "green" if vwap_diff >= 0 else "red"
-                mkt_tbl.add_row("Bar VWAP", Text(f"${vwap:,.2f} ({vwap_diff:+.2f}%)", style=v_style))
+                v_diff = (close_px - vwap) / vwap * 100.0
+                vwap_line = f"Bar VWAP: ${vwap:,.2f} ({v_diff:+.2f}%)"
             else:
-                mkt_tbl.add_row("Bar VWAP", "n/a")
-            mkt_tbl.add_row("5m Volume", f"{vol:,.0f}")
-            mkt_tbl.add_row("Bar Timestamp", _fmt_et(bar.get("ts")))
+                vwap_line = "Bar VWAP: n/a"
+
+            self._mkt_details_label.configure(
+                text=(
+                    f"5m Range: ${low_px:,.2f} – ${high_px:,.2f}\n"
+                    f"{vwap_line}\n"
+                    f"5m Volume: {vol:,.0f}\n"
+                    f"Last Bar: {_fmt_et(bar.get('ts'))}"
+                )
+            )
         else:
-            mkt_tbl.add_row("Market Feed", Text("No 5m bars yet", style="dim italic"))
+            self._price_label.configure(text="$---.--", text_color=TEXT_MUTED)
+            self._mkt_details_label.configure(
+                text="5m Range: waiting for bars...\nBar VWAP: --\n5m Volume: --\nLast Bar: --"
+            )
 
-        # Right sub-table: Decayed Sentiment Velocity & Social Attention
-        sf = snap.sentiment_features
-        sent_tbl = Table(box=None, show_header=False, padding=(0, 1))
-        sent_tbl.add_column(style="dim", width=17)
-        sent_tbl.add_column(justify="right")
-
-        def _pol_txt(val: float) -> Text:
-            style = "bold green" if val > 0.12 else ("bold red" if val < -0.12 else "yellow")
-            return Text(f"{val:+.3f}", style=style)
-
+        sf = view.sentiment_features
         d15 = float(sf.get("sent_decay_15m", 0.0))
         d60 = float(sf.get("sent_decay_60m", 0.0))
         d240 = float(sf.get("sent_decay_240m", 0.0))
@@ -470,298 +991,275 @@ class LiveDashboard:
         vol_z = float(sf.get("news_volume_zscore", 0.0))
         news_cnt = int(sf.get("news_count_window", 0.0))
 
-        sent_tbl.add_row("Sent 15m / 60m", Text.assemble(_pol_txt(d15), " / ", _pol_txt(d60)))
-        sent_tbl.add_row("Sent 240m", _pol_txt(d240))
-        sent_tbl.add_row("Velocity (15-60)", _pol_txt(vel))
-        z_style = "bold magenta" if vol_z >= 2.0 else "white"
-        sent_tbl.add_row("News Vol (1h)", Text(f"{news_cnt} (z={vol_z:+.2f})", style=z_style))
+        s_color = ACCENT_GREEN if d15 > 0.12 else (ACCENT_RED if d15 < -0.12 else ACCENT_AMBER)
+        self._sent_headline_stat.configure(text=f"15m Sentiment: {d15:+.3f}", text_color=s_color)
 
-        if snap.social_summary:
-            soc = snap.social_summary[0]
-            rank_val = soc.get("rank")
-            rank_str = f" (#{int(rank_val)})" if rank_val is not None and pd.notna(rank_val) else ""
-            sent_tbl.add_row("Reddit Mentions", f"{int(soc.get('mentions', 0))}{rank_str}")
+        if view.social_summary:
+            soc = view.social_summary[0]
+            rank_v = soc.get("rank")
+            rank_s = f" (Rank #{int(rank_v)})" if rank_v is not None and pd.notna(rank_v) else ""
+            reddit_line = f"Reddit Mentions: {int(soc.get('mentions', 0))}{rank_s}"
         else:
-            sent_tbl.add_row("Reddit Mentions", "n/a")
+            reddit_line = "Reddit Mentions: n/a"
 
-        grid.add_row(mkt_tbl, sent_tbl)
-        return Panel(
-            grid,
-            title="[bold]Intraday Market & Sentiment Velocity[/bold]",
-            border_style="cyan",
-            box=box.ROUNDED,
-            padding=(0, 1),
+        self._sent_details_label.configure(
+            text=(
+                f"60m / 240m: {d60:+.3f} / {d240:+.3f}\n"
+                f"Velocity (15m-60m): {vel:+.3f}\n"
+                f"1h News Vol: {news_cnt} (z={vol_z:+.2f})\n"
+                f"{reddit_line}"
+            )
         )
 
-    def _build_history_panel(self, snap: _SymbolSnapshot) -> Panel:
-        tbl = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 1))
-        tbl.add_column("Bar ET", width=9, style="dim")
-        tbl.add_column("Call", width=6)
-        tbl.add_column("Tier", width=9)
-        tbl.add_column("Up / Flat / Down", width=19, justify="center")
-        tbl.add_column("Top Driver", overflow="ellipsis", no_wrap=True)
+        # --- 3. Forecast History Table ---
+        for w in self._history_scroll.winfo_children():
+            w.destroy()
 
-        if not snap.recent_predictions:
-            tbl.add_row("--:--", "WAIT", "--", "-- / -- / --", "No historical predictions yet")
+        if not view.recent_predictions:
+            ctk.CTkLabel(
+                self._history_scroll,
+                text="No 5-minute forecasts recorded yet for this ticker.",
+                font=self._font_small,
+                text_color=TEXT_MUTED,
+            ).pack(anchor="w", padx=8, pady=8)
         else:
-            for row in snap.recent_predictions[: self.config.history_rows]:
+            for row in view.recent_predictions[: self.config.history_rows]:
                 cls = str(row.get("predicted_class", "FLAT")).upper()
                 tier = str(row.get("confidence_tier", "LOW")).upper()
-                c_style = "bold green" if cls == "UP" else ("bold red" if cls == "DOWN" else "yellow")
-                t_style = "bold green" if tier == "HIGH" else ("cyan" if tier == "MODERATE" else "dim")
-
-                probs_str = (
+                c_color = ACCENT_GREEN if cls == "UP" else (ACCENT_RED if cls == "DOWN" else ACCENT_AMBER)
+                probs = (
                     f"{float(row.get('p_up', 0))*100:4.1f}%/"
                     f"{float(row.get('p_flat', 0))*100:4.1f}%/"
                     f"{float(row.get('p_down', 0))*100:4.1f}%"
                 )
-                tbl.add_row(
-                    _fmt_et(row.get("bar_ts")),
-                    Text(cls, style=c_style),
-                    Text(tier, style=t_style),
-                    probs_str,
-                    str(row.get("top_driver") or "n/a"),
+                line = (
+                    f"{_fmt_et(row.get('bar_ts')):<9} {cls:<5} {tier:<9} "
+                    f"{probs:<19} {str(row.get('top_driver') or 'n/a')[:38]}"
                 )
+                ctk.CTkLabel(
+                    self._history_scroll,
+                    text=line,
+                    font=self._font_mono,
+                    text_color=c_color if tier != "LOW" else TEXT_MUTED,
+                    anchor="w",
+                ).pack(fill="x", padx=6, pady=2)
 
-        return Panel(
-            tbl,
-            title="[bold]Recent 5-Minute Forecasts[/bold]",
-            border_style="blue",
-            box=box.ROUNDED,
-            padding=(0, 1),
-        )
+        # --- 4. Loop 1 Company Dossier ---
+        for w in self._catalysts_frame.winfo_children():
+            w.destroy()
+        for w in self._risks_frame.winfo_children():
+            w.destroy()
 
-    def _build_dossier_panel(self, snap: _SymbolSnapshot, now: datetime) -> Panel:
-        dossier = snap.dossier
+        dossier = view.dossier
         if dossier is None:
-            return Panel(
-                Text(
-                    "Loop 1 LLM briefing pending...\n"
-                    "Indexing SEC filings/news into LanceDB and querying Ollama.",
-                    style="dim italic",
+            self._dossier_meta.configure(text="Pending Ollama briefing...")
+            self._bias_bar.set(0.5)
+            self._bias_bar.configure(progress_color=ACCENT_AMBER)
+            self._bias_val_label.configure(text=" +0.00 ", text_color=ACCENT_AMBER)
+            self._dossier_summary_label.configure(
+                text=(
+                    f"No LLM dossier stored for {view.symbol} yet.\n"
+                    f"Ensure Ollama is running (`ollama serve`) — Loop 1 is fetching SEC filings and news."
                 ),
-                title="[bold]Loop 1 Company Dossier (LLM)[/bold]",
-                border_style="magenta",
-                box=box.ROUNDED,
+                text_color=TEXT_MUTED,
             )
-
-        bias = float(dossier.get("macro_bias", 0.0))
-        model_name = str(dossier.get("model_name", "ollama"))
-        age_str = _fmt_age(dossier.get("generated_at"), now)
-
-        header = Text()
-        header.append("Macro Bias: ", style="bold white")
-        header.append_text(_bias_meter(bias, width=20))
-        header.append(f"   │   {model_name} ({age_str})", style="dim")
-
-        summary_txt = Text(str(dossier.get("summary_md", "")).strip(), style="white")
-
-        bullets = Text()
-        catalysts = dossier.get("catalysts") or []
-        if catalysts:
-            bullets.append("\nActive Catalysts:\n", style="bold green")
-            for c in catalysts[:4]:
-                bullets.append(f"  + {c}\n", style="green")
-
-        risks = dossier.get("risks") or []
-        if risks:
-            bullets.append("\nKey Risks:\n", style="bold red")
-            for r in risks[:4]:
-                bullets.append(f"  - {r}\n", style="red")
-
-        return Panel(
-            Group(header, Text(""), summary_txt, bullets),
-            title=f"[bold]Loop 1 Company Dossier ({snap.symbol})[/bold]",
-            border_style="magenta",
-            box=box.ROUNDED,
-            padding=(0, 1),
-        )
-
-    def _build_headlines_panel(self, snap: _SymbolSnapshot, now: datetime) -> Panel:
-        blocks: list[Any] = []
-
-        if snap.last_shock is not None:
-            sh = snap.last_shock
-            shock_txt = Text()
-            shock_txt.append(" SHOCK ALERT ", style="bold white on magenta")
-            shock_txt.append(
-                f" ({_fmt_age(sh.get('triggered_at'), now)} | "
-                f"pol={float(sh.get('polarity', 0.0)):+.2f} | "
-                f"z={float(sh.get('news_volume_zscore', 0.0)):+.2f}) ",
-                style="bold magenta",
-            )
-            shock_txt.append(str(sh.get("headline", ""))[:95], style="bold white")
-            blocks.append(shock_txt)
-
-        tbl = Table(box=box.SIMPLE_HEAD, expand=True, padding=(0, 1))
-        tbl.add_column("Age", width=8, style="dim")
-        tbl.add_column("Pol", width=6, justify="right")
-        tbl.add_column("Source", width=14, style="dim", overflow="ellipsis", no_wrap=True)
-        tbl.add_column("Headline", overflow="ellipsis", no_wrap=True)
-
-        if not snap.recent_headlines:
-            tbl.add_row("--", "--", "--", "No scored headlines recorded in last 16h.")
         else:
-            for item in snap.recent_headlines[: self.config.headline_rows]:
+            bias = max(-1.0, min(1.0, float(dossier.get("macro_bias", 0.0))))
+            b_color = ACCENT_GREEN if bias > 0.12 else (ACCENT_RED if bias < -0.12 else ACCENT_AMBER)
+            self._bias_bar.set((bias + 1.0) / 2.0)
+            self._bias_bar.configure(progress_color=b_color)
+            self._bias_val_label.configure(text=f" {bias:+.2f} ", text_color=b_color)
+            self._dossier_meta.configure(
+                text=f"{dossier.get('model_name', 'ollama')}  |  {_fmt_age(dossier.get('generated_at'), now)}"
+            )
+            self._dossier_summary_label.configure(
+                text=str(dossier.get("summary_md", "")).strip(),
+                text_color=TEXT_PRIMARY,
+            )
+
+            catalysts = dossier.get("catalysts") or []
+            if catalysts:
+                ctk.CTkLabel(
+                    self._catalysts_frame,
+                    text="Active Catalysts",
+                    font=self._font_body_bold,
+                    text_color=ACCENT_GREEN,
+                    anchor="w",
+                ).pack(anchor="w", pady=(4, 2))
+                for c in catalysts[:5]:
+                    ctk.CTkLabel(
+                        self._catalysts_frame,
+                        text=f"+  {c}",
+                        font=self._font_body,
+                        text_color="#bbf7d0",
+                        justify="left",
+                        anchor="w",
+                        wraplength=520,
+                    ).pack(anchor="w", padx=(6, 0), pady=1)
+
+            risks = dossier.get("risks") or []
+            if risks:
+                ctk.CTkLabel(
+                    self._risks_frame,
+                    text="Key Risks",
+                    font=self._font_body_bold,
+                    text_color=ACCENT_RED,
+                    anchor="w",
+                ).pack(anchor="w", pady=(6, 2))
+                for r in risks[:5]:
+                    ctk.CTkLabel(
+                        self._risks_frame,
+                        text=f"-  {r}",
+                        font=self._font_body,
+                        text_color="#fecaca",
+                        justify="left",
+                        anchor="w",
+                        wraplength=520,
+                    ).pack(anchor="w", padx=(6, 0), pady=1)
+
+        # --- 5. Live Scored Headlines ---
+        if view.last_shock is not None:
+            sh = view.last_shock
+            self._shock_banner.configure(
+                text=(
+                    f"SHOCK ALERT ({_fmt_age(sh.get('triggered_at'), now)} | "
+                    f"pol={float(sh.get('polarity', 0.0)):+.2f} | z={float(sh.get('news_volume_zscore', 0.0)):+.2f}): "
+                    f"{str(sh.get('headline', ''))[:85]}"
+                )
+            )
+            self._shock_banner.grid(row=1, column=0, sticky="ew", padx=12, pady=(2, 4))
+        else:
+            self._shock_banner.grid_forget()
+
+        for w in self._headlines_scroll.winfo_children():
+            w.destroy()
+
+        if not view.recent_headlines:
+            ctk.CTkLabel(
+                self._headlines_scroll,
+                text="No scored headlines recorded in the last 16 hours.",
+                font=self._font_small,
+                text_color=TEXT_MUTED,
+            ).pack(anchor="w", padx=8, pady=8)
+        else:
+            for item in view.recent_headlines[: self.config.headline_rows]:
                 pol = float(item.get("polarity", 0.0))
-                p_style = "bold green" if pol > 0.15 else ("bold red" if pol < -0.15 else "yellow")
+                p_bg = "#14532d" if pol > 0.15 else ("#7f1d1d" if pol < -0.15 else "#422006")
+                p_fg = "#86efac" if pol > 0.15 else ("#fca5a5" if pol < -0.15 else "#fde68a")
+
+                row_f = ctk.CTkFrame(self._headlines_scroll, fg_color=BG_ROW, corner_radius=6)
+                row_f.pack(fill="x", padx=4, pady=3)
+                row_f.grid_columnconfigure(1, weight=1)
+
+                ctk.CTkLabel(
+                    row_f,
+                    text=f"{pol:+.2f}",
+                    font=self._font_mono,
+                    fg_color=p_bg,
+                    text_color=p_fg,
+                    corner_radius=4,
+                    width=54,
+                ).grid(row=0, column=0, padx=(8, 8), pady=6, sticky="n")
+
                 src = str(item.get("source", "")).split(":")[-1]
-                tbl.add_row(
-                    _fmt_age(item.get("published_at"), now),
-                    Text(f"{pol:+.2f}", style=p_style),
-                    src,
-                    str(item.get("headline", "")),
-                )
+                age = _fmt_age(item.get("published_at"), now)
+                headline_text = f"{item.get('headline', '')}  [{src} • {age}]"
+                ctk.CTkLabel(
+                    row_f,
+                    text=headline_text,
+                    font=self._font_small,
+                    text_color=TEXT_PRIMARY,
+                    justify="left",
+                    anchor="w",
+                    wraplength=470,
+                ).grid(row=0, column=1, sticky="ew", padx=(0, 8), pady=6)
 
-        blocks.append(tbl)
-        return Panel(
-            Group(*blocks),
-            title="[bold]FinSense-ModernBERT Live Headlines[/bold]",
-            border_style="cyan",
-            box=box.ROUNDED,
-            padding=(0, 1),
+        self._last_updated_label.configure(
+            text=f"Last UI sync: {_fmt_et(view.synced_at, include_seconds=True)}"
         )
 
-    def _build_footer(self) -> Panel:
-        if not self._log_lines:
-            txt = Text("System initialized. Waiting for background feed events...", style="dim")
-        else:
-            txt = Text()
-            for idx, (ts_str, lvl, msg) in enumerate(self._log_lines):
-                if idx > 0:
-                    txt.append("\n")
-                lvl_style = (
-                    "bold red" if lvl in ("ERROR", "CRITICAL") else (
-                        "yellow" if lvl == "WARNING" else "dim cyan"
-                    )
-                )
-                txt.append(f"{ts_str} ", style="dim")
-                txt.append(f"[{lvl:<7}] ", style=lvl_style)
-                txt.append(msg, style="white")
+    def _tick_clock(self) -> None:
+        """Lightweight 1-second heartbeat updating countdown, status badges & log line."""
+        if self._closed or self._root is None:
+            return
 
-        return Panel(
-            txt,
-            title="[dim]System Log[/dim]",
-            border_style="dim white",
-            box=box.ROUNDED,
-            padding=(0, 1),
-        )
-
-    def render(self) -> Layout:
-        """Assemble the complete terminal layout from the latest thread-safe state."""
         now = _utc_now()
+        remaining = int((self._next_refresh_at - now).total_seconds())
+        if remaining <= 0:
+            self.trigger_refresh(reset_timer=True)
+            remaining = int((self._next_refresh_at - now).total_seconds())
+
+        mins, secs = divmod(max(0, remaining), 60)
+        self._countdown_label.configure(
+            text=f"Next 5m update: {mins:02d}:{secs:02d}  |  {_fmt_et(now, include_seconds=True)}"
+        )
+
         with self._lock:
-            snap = self._snapshots[self.active_symbol]
-            header = self._build_header(snap, now)
-            pred_panel = self._build_prediction_panel(snap, now)
-            mkt_panel = self._build_market_and_sentiment_panel(snap)
-            hist_panel = self._build_history_panel(snap)
-            dossier_panel = self._build_dossier_panel(snap, now)
-            news_panel = self._build_headlines_panel(snap, now)
-            footer = self._build_footer()
+            status_str = "  |  ".join(f"{k}: {v}" for k, v in self._status_flags.items())
+            last_log = self._log_lines[-1] if self._log_lines else None
 
-        root = Layout(name="root")
-        root.split_column(
-            Layout(header, name="header", size=3),
-            Layout(name="body", ratio=1),
-            Layout(footer, name="footer", size=self.config.log_buffer_size + 2),
-        )
+        self._status_bar_label.configure(text=status_str)
+        if last_log is not None:
+            ts_s, lvl, msg = last_log
+            color = ACCENT_RED if lvl in ("ERROR", "CRITICAL") else (
+                ACCENT_AMBER if lvl == "WARNING" else TEXT_MUTED
+            )
+            self._footer_log_label.configure(text=f"{ts_s} [{lvl}] {msg}", text_color=color)
 
-        root["body"].split_row(
-            Layout(name="left", ratio=1),
-            Layout(name="right", ratio=1),
-        )
-        root["left"].split_column(
-            Layout(pred_panel, name="prediction", size=11),
-            Layout(mkt_panel, name="market", size=8),
-            Layout(hist_panel, name="history", ratio=1),
-        )
-        root["right"].split_column(
-            Layout(dossier_panel, name="dossier", ratio=3),
-            Layout(news_panel, name="headlines", ratio=2),
-        )
-        return root
+        try:
+            self._root.after(1000, self._tick_clock)
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------------
-    # 4. Async Lifecycle (Runs Concurrently Inside `main.py`)
+    # 5. Main-Thread Run Loop & Clean Shutdown
     # ------------------------------------------------------------------
 
-    def _attach_log_interceptor(self) -> None:
+    def _attach_log_handler(self) -> None:
         if not self.config.intercept_root_logs:
             return
         root_logger = logging.getLogger()
-        self._detached_handlers = [
-            h for h in root_logger.handlers if isinstance(h, logging.StreamHandler)
-        ]
-        for h in self._detached_handlers:
-            root_logger.removeHandler(h)
-        root_logger.addHandler(self._log_handler)
+        if self._log_handler not in root_logger.handlers:
+            root_logger.addHandler(self._log_handler)
 
-    def _detach_log_interceptor(self) -> None:
-        if not self.config.intercept_root_logs:
-            return
+    def _detach_log_handler(self) -> None:
         root_logger = logging.getLogger()
-        root_logger.removeHandler(self._log_handler)
-        for h in self._detached_handlers:
-            root_logger.addHandler(h)
-        self._detached_handlers.clear()
+        if self._log_handler in root_logger.handlers:
+            root_logger.removeHandler(self._log_handler)
 
-    async def start(self) -> None:
-        """Start the live terminal render loop and background DuckDB sync loop."""
-        self._stop_event.clear()
-        self._attach_log_interceptor()
-
-        # Perform one initial sync before opening the Live frame.
-        try:
-            await asyncio.to_thread(self._sync_from_storage_sync)
-        except Exception as exc:
-            self.add_event(f"Initial storage sync warning: {exc}", level="WARNING")
-
-        sync_task = asyncio.create_task(self._storage_sync_loop(), name="dashboard_sync")
-        refresh_delay = 1.0 / max(0.5, float(self.config.refresh_per_second))
-
-        try:
-            with Live(
-                self.render(),
-                console=self._console,
-                refresh_per_second=self.config.refresh_per_second,
-                screen=self.config.use_alt_screen,
-                transient=False,
-            ) as live:
-                while not self._stop_event.is_set():
-                    live.update(self.render())
-                    try:
-                        await asyncio.wait_for(self._stop_event.wait(), timeout=refresh_delay)
-                        break
-                    except asyncio.TimeoutError:
-                        continue
-        except asyncio.CancelledError:
-            raise
-        finally:
-            sync_task.cancel()
+    def _handle_close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._detach_log_handler()
+        if self._on_window_close is not None:
             try:
-                await sync_task
-            except asyncio.CancelledError:
+                self._on_window_close()
+            except Exception:
                 pass
-            self._detach_log_interceptor()
-
-    async def _storage_sync_loop(self) -> None:
-        while not self._stop_event.is_set():
+        if self._root is not None:
             try:
-                await asyncio.wait_for(
-                    self._stop_event.wait(),
-                    timeout=self.config.storage_sync_seconds,
-                )
-                break
-            except asyncio.TimeoutError:
-                try:
-                    await asyncio.to_thread(self._sync_from_storage_sync)
-                except Exception as exc:
-                    self.add_event(f"Dashboard sync error: {exc}", level="WARNING")
+                self._root.quit()
+                self._root.destroy()
+            except Exception:
+                pass
 
-    async def stop(self) -> None:
-        """Stop the live terminal loop and restore normal logging."""
-        self._stop_event.set()
+    def run_blocking(self) -> None:
+        """Build and run the CustomTkinter event loop on the main thread."""
+        self._attach_log_handler()
+        root = self._build_window()
+        if self._backend_ready:
+            root.after(200, lambda: self.trigger_refresh(reset_timer=True))
+        root.after(1000, self._tick_clock)
+        try:
+            root.mainloop()
+        finally:
+            self._closed = True
+            self._detach_log_handler()
+
+
+# Backward-compatible alias
+LiveDashboard = StockDashboardGUI
 
 
 # ----------------------------------------------------------------------
@@ -772,14 +1270,14 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
     test_dir = Path("data/store_smoke_test")
 
-    async def _demo() -> None:
-        with StorageManager(
-            duckdb_path=test_dir / "dashboard_test.duckdb",
-            lancedb_dir=test_dir / "dashboard_lancedb",
-            embedding_dim=4,
-        ) as store:
-            now = _utc_now().replace(second=0, microsecond=0)
-            bars = pd.DataFrame(
+    with StorageManager(
+        duckdb_path=test_dir / "gui_test.duckdb",
+        lancedb_dir=test_dir / "gui_lancedb",
+        embedding_dim=4,
+    ) as store:
+        now = _utc_now().replace(second=0, microsecond=0)
+        store.upsert_bars_5m(
+            pd.DataFrame(
                 [
                     {
                         "symbol": "NVDA",
@@ -805,94 +1303,80 @@ if __name__ == "__main__":
                     },
                 ]
             )
-            store.upsert_bars_5m(bars)
-            store.upsert_sentiment_events(
-                [
-                    {
-                        "event_id": "dash_evt_1",
-                        "symbol": "NVDA",
-                        "source": "finnhub:reuters",
-                        "published_at": now - timedelta(minutes=3),
-                        "headline": "Hyperscalers expand Q1 Blackwell rack orders ahead of schedule",
-                        "p_pos": 0.91,
-                        "p_neg": 0.03,
-                        "p_neu": 0.06,
-                        "polarity": 0.88,
-                    },
-                    {
-                        "event_id": "dash_evt_2",
-                        "symbol": "NVDA",
-                        "source": "marketaux:bloomberg",
-                        "published_at": now - timedelta(minutes=38),
-                        "headline": "Semiconductor ETF leads morning volume on strong data center checks",
-                        "p_pos": 0.74,
-                        "p_neg": 0.08,
-                        "p_neu": 0.18,
-                        "polarity": 0.66,
-                    },
-                ]
-            )
-            store.upsert_social_metrics(
-                [
-                    {
-                        "symbol": "NVDA",
-                        "ts": now - timedelta(minutes=2),
-                        "source": "apewisdom_reddit",
-                        "mentions": 184,
-                        "rank": 2,
-                        "upvotes": 1420,
-                    }
-                ]
-            )
-            store.save_dossier_snapshot(
-                symbol="NVDA",
-                macro_bias=0.58,
-                summary_md=(
-                    "Data-center demand remains the dominant intraday driver following "
-                    "fresh hyperscaler order reports. Price is holding above session VWAP "
-                    "with expanding relative volume and supportive semiconductor sector breadth."
-                ),
-                catalysts=[
-                    "Accelerated hyperscaler Blackwell rack order confirmations",
-                    "Positive relative strength vs. QQQ on 1.6x average volume",
-                ],
-                risks=[
-                    "Ongoing export licensing headline sensitivity",
-                    "Extended intraday distance above session VWAP",
-                ],
-                model_name="qwen3:14b",
-                generated_at=now - timedelta(minutes=4),
-            )
-            store.save_prediction_5m(
-                symbol="NVDA",
-                bar_ts=now - timedelta(minutes=5),
-                p_up=0.635,
-                p_flat=0.225,
-                p_down=0.140,
-                predicted_class="UP",
-                confidence_tier="HIGH",
-                model_version="nvda_lgbm_5m_demo",
-                top_driver="sent_decay_15m (+0.42), session_vwap_dist_pct (+0.29)",
-                predicted_at=now,
-            )
-
-            dash = LiveDashboard(storage=store, symbols=["NVDA"])
-            dash.set_status("Market", "LIVE")
-            dash.set_status("LLM", "OK (2.8s)")
-            dash.on_sentiment_shock(
-                "NVDA",
+        )
+        store.upsert_sentiment_events(
+            [
                 {
-                    "triggered_at": now - timedelta(minutes=3),
+                    "event_id": "gui_evt_1",
+                    "symbol": "NVDA",
+                    "source": "finnhub:reuters",
+                    "published_at": now - timedelta(minutes=3),
                     "headline": "Hyperscalers expand Q1 Blackwell rack orders ahead of schedule",
+                    "p_pos": 0.91,
+                    "p_neg": 0.03,
+                    "p_neu": 0.06,
                     "polarity": 0.88,
-                    "news_volume_zscore": 2.85,
                 },
-            )
-            dash.add_event("Smoke test running — dashboard will exit cleanly in 6 seconds.")
+                {
+                    "event_id": "gui_evt_2",
+                    "symbol": "NVDA",
+                    "source": "marketaux:bloomberg",
+                    "published_at": now - timedelta(minutes=38),
+                    "headline": "Semiconductor ETF leads morning volume on strong data center checks",
+                    "p_pos": 0.74,
+                    "p_neg": 0.08,
+                    "p_neu": 0.18,
+                    "polarity": 0.66,
+                },
+            ]
+        )
+        store.upsert_social_metrics(
+            [
+                {
+                    "symbol": "NVDA",
+                    "ts": now - timedelta(minutes=2),
+                    "source": "apewisdom_reddit",
+                    "mentions": 184,
+                    "rank": 2,
+                    "upvotes": 1420,
+                }
+            ]
+        )
+        store.save_dossier_snapshot(
+            symbol="NVDA",
+            macro_bias=0.58,
+            summary_md=(
+                "Data-center demand remains the dominant intraday driver following "
+                "fresh hyperscaler order reports. Price is holding above session VWAP "
+                "with expanding relative volume and supportive semiconductor sector breadth."
+            ),
+            catalysts=[
+                "Accelerated hyperscaler Blackwell rack order confirmations",
+                "Positive relative strength vs. QQQ on 1.6x average volume",
+            ],
+            risks=[
+                "Ongoing export licensing headline sensitivity",
+                "Extended intraday distance above session VWAP",
+            ],
+            model_name="qwen3:14b",
+            generated_at=now - timedelta(minutes=4),
+        )
+        store.save_prediction_5m(
+            symbol="NVDA",
+            bar_ts=now - timedelta(minutes=5),
+            p_up=0.635,
+            p_flat=0.225,
+            p_down=0.140,
+            predicted_class="UP",
+            confidence_tier="HIGH",
+            model_version="nvda_lgbm_5m_demo",
+            top_driver="sent_decay_15m (+0.42), session_vwap_dist_pct (+0.29)",
+            predicted_at=now,
+        )
 
-            task = asyncio.create_task(dash.start())
-            await asyncio.sleep(6.0)
-            await dash.stop()
-            await task
-
-    asyncio.run(_demo())
+        gui = StockDashboardGUI(storage=store, symbols=["NVDA", "AAPL", "MSFT"])
+        gui.set_status("Market", "LIVE")
+        gui.set_status("News", "OK")
+        gui.set_status("LLM", "OK (2.8s)")
+        gui.set_status("Model", "OK (18ms)")
+        gui.run_blocking()
