@@ -1,0 +1,44 @@
+# ==============================================================================
+# Local 5-Minute Stock Intelligence & RAG Stack
+# Target Environment: Python 3.11 / 3.12 | Windows 11 | RTX 5060 Ti 16GB | 64GB RAM
+#
+# Step 1 (Run FIRST in PyCharm terminal to guarantee Blackwell CUDA 12.8 build):
+#   pip install torch --index-url https://download.pytorch.org/whl/cu128
+# Step 2 (Install everything below):
+#   pip install -r requirements.txt
+# ==============================================================================
+
+# --- Core Data & Numerical Stack ---
+numpy>=2.0.0
+pandas>=2.2.0
+pyarrow>=18.0.0
+tzdata>=2024.2                    # Required on Windows for ZoneInfo("America/New_York")
+
+# --- Local Storage (In-Process Analytical + Embedded Hybrid Vector/BM25) ---
+duckdb>=1.4.0
+lancedb>=0.25.0
+
+# --- Market, Fundamental & Filing Feeds ---
+alpaca-py>=0.43.0                 # Live IEX WebSocket + REST warm-up
+massive>=2.10.0                   # Historical 5-minute training backfill (formerly Polygon)
+yfinance>=0.2.50                  # Company profiles & valuation ratios
+edgartools>=4.0.0                 # SEC EDGAR 10-K / 10-Q / 8-K parsing
+httpx>=0.28.0                     # Async Finnhub, Marketaux, ApeWisdom & Ollama calls
+# stockgeist-client-python        # Optional: uncomment only if using STOCKGEIST_API_KEY
+
+# --- Local AI, Sentiment, Embeddings & Reranking ---
+# torch>=2.7.0                    # Installed in Step 1 via --index-url .../cu128
+transformers>=4.48.0              # Required for FinSense-ModernBERT architecture
+sentence-transformers>=5.0.0      # BGE-base-en-v1.5 embeddings & BGE-reranker-base
+accelerate>=1.0.0                 # Clean dtype loading for Transformers models
+safetensors>=0.4.5
+
+# --- Quantitative Forecasting & Calibration ---
+lightgbm>=4.6.0
+scikit-learn>=1.6.0
+joblib>=1.4.0
+
+# --- Configuration, Schema Validation & Live Terminal UI ---
+pydantic>=2.9.0
+python-dotenv>=1.0.1
+rich>=13.9.0
