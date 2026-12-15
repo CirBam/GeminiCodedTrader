@@ -15,6 +15,7 @@ import duckdb
 import lancedb
 import pyarrow as pa
 from lancedb.rerankers import RRFReranker
+import numpy as np
 
 logger = logging.getLogger(__name__)
 
@@ -589,13 +590,13 @@ class StorageManager:
             "model_name": row[6],
         }
 
-    def get_recent_predictions(self, symbol: str, limit: int = 20) -> pd.DataFrame:
-        """Fetch recent 5-minute predictions for the live dashboard."""
+    def get_recent_predictions(self, symbol: str, limit: int = 24) -> pd.DataFrame:
         cur = self._get_cursor()
         return cur.execute(
             """
             SELECT symbol, bar_ts, predicted_at, p_up, p_flat, p_down,
-                   predicted_class, confidence_tier, top_driver, model_version
+                   predicted_class, confidence_tier, model_version, top_driver,
+                   actual_ret_5m, actual_class, is_hit, graded_at
             FROM predictions_5m
             WHERE symbol = ?
             ORDER BY bar_ts DESC
@@ -604,6 +605,222 @@ class StorageManager:
             [symbol.upper(), int(limit)],
         ).df()
 
+    def grade_predictions_for_symbol(
+            self,
+            symbol: str,
+            dead_zone_atr_mult: float = 0.25,
+            min_dead_zone_pct: float = 0.0003,
+            max_gap_minutes: int = 10,
+    ) -> int:
+        """Compare ungraded 5m predictions against the realized next 5m bar close."""
+        sym = symbol.upper()
+        cur = self._get_cursor()
+        ungraded = cur.execute(
+            """
+            SELECT bar_ts, predicted_class
+            FROM predictions_5m
+            WHERE symbol = ?
+              AND graded_at IS NULL
+            ORDER BY bar_ts ASC
+            """,
+            [sym],
+        ).df()
+        if ungraded.empty:
+            return 0
+
+        min_ts = pd.to_datetime(ungraded["bar_ts"], utc=True).min() - timedelta(hours=3)
+        bars = cur.execute(
+            """
+            SELECT ts, high, low, close
+            FROM bars_5m
+            WHERE symbol = ? AND ts >= ?
+            ORDER BY ts ASC
+            """,
+            [sym, min_ts.to_pydatetime()],
+        ).df()
+        if len(bars) < 2:
+            return 0
+
+        bars["ts"] = pd.to_datetime(bars["ts"], utc=True)
+        bars = bars.drop_duplicates(subset=["ts"], keep="last").reset_index(drop=True)
+
+        # Estimate local ATR% for the exact same volatility dead-zone used in training
+        prev_c = bars["close"].shift(1)
+        tr = pd.concat(
+            [
+                bars["high"] - bars["low"],
+                (bars["high"] - prev_c).abs(),
+                (bars["low"] - prev_c).abs(),
+            ],
+            axis=1,
+        ).max(axis=1)
+        atr_pct = (tr.ewm(alpha=1.0 / 14.0, min_periods=3, adjust=False).mean() / bars["close"]).fillna(0.001)
+        bars["dead_zone"] = np.maximum(atr_pct.to_numpy() * dead_zone_atr_mult, min_dead_zone_pct)
+
+        ts_to_idx = {ts: idx for idx, ts in enumerate(bars["ts"])}
+        now = datetime.now(timezone.utc)
+        graded_count = 0
+
+        for row in ungraded.itertuples(index=False):
+            p_ts = pd.Timestamp(row.bar_ts)
+            if p_ts.tzinfo is None:
+                p_ts = p_ts.tz_localize("UTC")
+            else:
+                p_ts = p_ts.tz_convert("UTC")
+
+            idx = ts_to_idx.get(p_ts)
+            if idx is None or idx + 1 >= len(bars):
+                # Mark stale session-end bars (>18h old) as GAP so they don't re-scan forever
+                if (now - p_ts.to_pydatetime()).total_seconds() > 18 * 3600:
+                    cur.execute(
+                        """
+                        UPDATE predictions_5m
+                        SET actual_class = 'GAP',
+                            graded_at    = ?
+                        WHERE symbol = ?
+                          AND bar_ts = ?
+                        """,
+                        [now, sym, p_ts.to_pydatetime()],
+                    )
+                continue
+
+            next_ts = bars.loc[idx + 1, "ts"]
+            gap_min = (next_ts - p_ts).total_seconds() / 60.0
+            if gap_min <= 0 or gap_min > max_gap_minutes:
+                cur.execute(
+                    """
+                    UPDATE predictions_5m
+                    SET actual_class = 'GAP',
+                        graded_at    = ?
+                    WHERE symbol = ?
+                      AND bar_ts = ?
+                    """,
+                    [now, sym, p_ts.to_pydatetime()],
+                )
+                continue
+
+            c_now = float(bars.loc[idx, "close"])
+            c_next = float(bars.loc[idx + 1, "close"])
+            if c_now <= 0:
+                continue
+
+            ret_5m = (c_next - c_now) / c_now
+            dz = float(bars.loc[idx, "dead_zone"])
+            actual_cls = "UP" if ret_5m > dz else ("DOWN" if ret_5m < -dz else "FLAT")
+
+            pred_cls = str(row.predicted_class).upper()
+            if pred_cls == "UP":
+                is_hit = bool(ret_5m > 0.0)
+            elif pred_cls == "DOWN":
+                is_hit = bool(ret_5m < 0.0)
+            else:
+                is_hit = bool(actual_cls == "FLAT")
+
+            cur.execute(
+                """
+                UPDATE predictions_5m
+                SET actual_ret_5m = ?,
+                    actual_class  = ?,
+                    is_hit        = ?,
+                    graded_at     = ?
+                WHERE symbol = ?
+                  AND bar_ts = ?
+                """,
+                [float(ret_5m), actual_cls, is_hit, now, sym, p_ts.to_pydatetime()],
+            )
+            graded_count += 1
+
+        return graded_count
+
+    def get_accuracy_stats(
+            self,
+            symbol: Optional[str] = None,
+            lookback_days: int = 7,
+    ) -> dict[str, Any]:
+        """Return live directional hit-rate and simulated return (bps) for graded calls."""
+        cur = self._get_cursor()
+        cutoff = datetime.now(timezone.utc) - timedelta(days=int(lookback_days))
+        where = "WHERE graded_at IS NOT NULL AND actual_ret_5m IS NOT NULL AND bar_ts >= ?"
+        params: list[Any] = [cutoff]
+        if symbol:
+            where += " AND symbol = ?"
+            params.append(symbol.upper())
+
+        df = cur.execute(
+            f"""
+            SELECT predicted_class, confidence_tier, actual_ret_5m, is_hit
+            FROM predictions_5m
+            {where}
+            """,
+            params,
+        ).df()
+
+        if df.empty:
+            return {
+                "graded_total": 0,
+                "actionable_count": 0,
+                "actionable_hits": 0,
+                "actionable_hit_rate": None,
+                "high_count": 0,
+                "high_hit_rate": None,
+                "sim_net_bps": 0.0,
+            }
+
+        act = df.loc[df["confidence_tier"].isin(["MODERATE", "HIGH"]) & df["predicted_class"].isin(["UP", "DOWN"])]
+        high = act.loc[act["confidence_tier"] == "HIGH"]
+
+        if not act.empty:
+            signs = np.where(act["predicted_class"] == "UP", 1.0, -1.0)
+            sim_net_bps = float(np.sum(signs * act["actual_ret_5m"].to_numpy(dtype=np.float64)) * 10_000.0)
+            act_hits = int(act["is_hit"].fillna(False).sum())
+            act_rate = round(act_hits / len(act) * 100.0, 1)
+        else:
+            sim_net_bps = 0.0
+            act_hits = 0
+            act_rate = None
+
+        high_rate = (
+            round(float(high["is_hit"].fillna(False).mean()) * 100.0, 1)
+            if not high.empty
+            else None
+        )
+
+        return {
+            "graded_total": int(len(df)),
+            "actionable_count": int(len(act)),
+            "actionable_hits": act_hits,
+            "actionable_hit_rate": act_rate,
+            "high_count": int(len(high)),
+            "high_hit_rate": high_rate,
+            "sim_net_bps": round(sim_net_bps, 1),
+        }
+
+    def get_top_latest_signals(self, limit: int = 5, max_age_hours: int = 72) -> list[dict[str, Any]]:
+        """Return the highest-conviction latest forecast per ticker for the GUI Radar strip."""
+        cur = self._get_cursor()
+        cutoff = datetime.now(timezone.utc) - timedelta(hours=int(max_age_hours))
+        df = cur.execute(
+            """
+            WITH latest AS (SELECT *,
+                                   ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY bar_ts DESC) AS rn
+                            FROM predictions_5m
+                            WHERE bar_ts >= ?)
+            SELECT symbol,
+                   bar_ts,
+                   predicted_class,
+                   confidence_tier,
+                   p_up,
+                   p_flat,
+                   p_down,
+                   top_driver
+            FROM latest
+            WHERE rn = 1
+            ORDER BY CASE confidence_tier WHEN 'HIGH' THEN 3 WHEN 'MODERATE' THEN 2 ELSE 1 END DESC,
+                     GREATEST(p_up, p_down) DESC LIMIT ?
+            """,
+            [cutoff, int(limit)],
+        ).df()
+        return df.to_dict(orient="records") if not df.empty else []
     # ------------------------------------------------------------------
     # LanceDB Operations (Filings & Full-Article Hybrid RAG)
     # ------------------------------------------------------------------

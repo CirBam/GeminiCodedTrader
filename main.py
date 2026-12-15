@@ -9,9 +9,13 @@ import logging
 import signal
 import sys
 import threading
+from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Optional
+
+import httpx
+import torch
 
 from config import AppConfig, load_config
 from data.market_feed import MarketFeedManager
@@ -21,6 +25,13 @@ from engines.dossier_llm import DossierEngine
 from engines.predictor import FiveMinutePredictor
 from engines.sentiment_scorer import SentimentScorer
 from pipeline.feature_builder import build_live_feature_row
+from pipeline.train_ssm import (
+    DEFAULT_LIQUID_POOL,
+    SSMTrainConfig,
+    backfill_alpaca_history,
+    load_multi_ticker_blocks,
+    train_and_save_ssm,
+)
 from ui.dashboard import StockDashboardGUI
 
 logger = logging.getLogger("main")
@@ -82,6 +93,8 @@ class TradingApp:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._shutdown_event: Optional[asyncio.Event] = None
         self._switch_locks: dict[str, asyncio.Lock] = {}
+        self._retrain_lock: Optional[asyncio.Lock] = None
+        self._retrain_active = False
 
         self.storage: Optional[StorageManager] = None
         self.sentiment_scorer: Optional[SentimentScorer] = None
@@ -118,8 +131,158 @@ class TradingApp:
             return
         asyncio.run_coroutine_threadsafe(self.refresh_symbol_now(symbol), loop)
 
+    def submit_retrain_model(self) -> None:
+        """Thread-safe bridge invoked by the GUI 'Retrain Model' button."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        asyncio.run_coroutine_threadsafe(self.retrain_model_gated(), loop)
+
     # ------------------------------------------------------------------
-    # 1. Dynamic Stock Selection & On-Demand Refresh
+    # 1. Gated Retraining (VRAM Handoff) & 20-Stock Pool Radar
+    # ------------------------------------------------------------------
+
+    async def _unload_ollama_vram(self) -> None:
+        """Ask Ollama daemon to evict qwen3:14b immediately so RTX 5060 Ti VRAM is free."""
+        url = f"{self.cfg.dossier.ollama_base_url.rstrip('/')}/api/generate"
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as client:
+                await client.post(
+                    url,
+                    json={"model": self.cfg.dossier.ollama_model, "keep_alive": 0},
+                )
+            logger.info("Evicted %s from Ollama VRAM prior to retraining.", self.cfg.dossier.ollama_model)
+        except Exception as exc:
+            logger.debug("Ollama VRAM eviction skipped: %s", exc)
+
+    async def retrain_model_gated(self) -> None:
+        """Gated maintenance cycle: free VRAM -> catch up bars -> retrain SSM -> hot-reload."""
+        if self._retrain_lock is None or self.storage is None:
+            return
+        if self._retrain_lock.locked():
+            return
+
+        async with self._retrain_lock:
+            self._retrain_active = True
+            if self.dashboard is not None:
+                self.dashboard.set_retraining_state(True, "Retrain: freeing GPU VRAM...")
+                self.dashboard.set_status("Model", "TRAIN")
+
+            try:
+                # 1. Free GPU memory from Loop 1 (Ollama + BGE) and Loop 2A (ModernBERT)
+                await self._unload_ollama_vram()
+                if self.dossier_engine is not None:
+                    await asyncio.to_thread(self.dossier_engine.unload)
+                if self.sentiment_scorer is not None:
+                    await asyncio.to_thread(self.sentiment_scorer.unload)
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+
+                # 2. Share the live DuckDB connection (zero file-lock conflicts)
+                pool_syms = sorted(set(DEFAULT_LIQUID_POOL) | set(self.cfg.target_symbols))
+                all_market_syms = sorted(set(pool_syms) | set(self.cfg.benchmark_symbols))
+
+                if self.dashboard is not None:
+                    self.dashboard.add_event("Retrain: catching up recent 5m Alpaca bars for 20-stock pool...")
+                await asyncio.to_thread(
+                    backfill_alpaca_history,
+                    self.storage,
+                    all_market_syms,
+                    self.cfg.alpaca_api_key,
+                    self.cfg.alpaca_secret_key,
+                    5,
+                    self.cfg.alpaca_feed,
+                )
+
+                # 3. Build multi-ticker dataset & run purged walk-forward training on GPU
+                if self.dashboard is not None:
+                    self.dashboard.add_event("Retrain: running purged walk-forward HybridSSM training on GPU...")
+                train_cfg = SSMTrainConfig(
+                    duckdb_path=self.cfg.duckdb_path,
+                    lancedb_dir=self.cfg.lancedb_dir,
+                    model_dir=self.cfg.model_dir,
+                    benchmark_symbols=self.cfg.benchmark_symbols,
+                    seq_len=self.cfg.predictor.ssm_seq_len,
+                )
+                blocks = await asyncio.to_thread(
+                    load_multi_ticker_blocks,
+                    self.storage,
+                    pool_syms,
+                    self.cfg.feature,
+                    train_cfg.seq_len,
+                )
+                _, report = await asyncio.to_thread(
+                    train_and_save_ssm,
+                    blocks,
+                    "global_ssm_5m",
+                    self.cfg.feature,
+                    train_cfg,
+                )
+
+                # 4. Hot-reload updated checkpoint into predictor
+                if self.predictor is not None:
+                    await asyncio.to_thread(self.predictor.preload_models)
+
+                oos = report.get("aggregate_oos", {})
+                summary = (
+                    f"Retrain complete ({report.get('elapsed_seconds', 0):.0f}s) | "
+                    f"OOS Skill={oos.get('log_loss_skill', 0):+.3f} | T={report.get('final_temperature', 1.0):.2f}"
+                )
+                logger.info(summary)
+                if self.dashboard is not None:
+                    self.dashboard.set_status("Model", "READY")
+                    self.dashboard.set_retraining_state(False, summary)
+                    self.dashboard.trigger_refresh(reset_timer=False)
+            except Exception as exc:
+                logger.exception("Gated retraining failed: %s", exc)
+                if self.dashboard is not None:
+                    self.dashboard.set_status("Model", "ERR")
+                    self.dashboard.set_retraining_state(False, f"Retrain failed: {exc}")
+            finally:
+                self._retrain_active = False
+
+    async def _radar_scan_loop(self) -> None:
+        """Every 5 minutes (+14s), refresh & score the 20-stock pool for the GUI Radar."""
+        pool_syms = sorted(set(DEFAULT_LIQUID_POOL) | set(self.cfg.target_symbols))
+        first_run = True
+
+        while self._shutdown_event is not None and not self._shutdown_event.is_set():
+            if not first_run:
+                now = datetime.now(timezone.utc)
+                floored = now.replace(minute=(now.minute // 5) * 5, second=0, microsecond=0)
+                nxt = floored + timedelta(minutes=5, seconds=14)
+                wait_s = max(5.0, (nxt - now).total_seconds())
+                try:
+                    await asyncio.wait_for(self._shutdown_event.wait(), timeout=wait_s)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                first_run = False
+                await asyncio.sleep(3.0)
+
+            if self._retrain_active or self.predictor is None or self.market_feed is None:
+                continue
+
+            try:
+                await asyncio.to_thread(
+                    self.market_feed.warmup_recent_bars_alpaca,
+                    pool_syms,
+                    2,
+                )
+                top_signals = await asyncio.to_thread(
+                    self.predictor.scan_pool_signals,
+                    pool_syms,
+                    True,
+                    5,
+                )
+                if self.dashboard is not None and top_signals:
+                    self.dashboard.on_radar_updated(top_signals)
+            except Exception as exc:
+                logger.debug("Pool radar scan cycle skipped: %s", exc)
+
+    # ------------------------------------------------------------------
+    # 2. Dynamic Stock Selection & On-Demand Refresh
     # ------------------------------------------------------------------
 
     def _get_switch_lock(self, symbol: str) -> asyncio.Lock:
@@ -139,7 +302,6 @@ class TradingApp:
         async with lock:
             is_new = False
 
-            # 1. Register across all live modules
             if self.market_feed is not None and sym not in self.market_feed.symbols:
                 self.market_feed.symbols.append(sym)
                 is_new = True
@@ -171,7 +333,6 @@ class TradingApp:
 
             logger.info("Loading newly selected ticker %s (bars, news, profile, dossier)...", sym)
 
-            # 2. Parallel warm-up for the newly selected ticker
             tasks = []
             if self.market_feed is not None:
                 tasks.append(
@@ -192,13 +353,11 @@ class TradingApp:
                     if isinstance(r, Exception):
                         logger.warning("Warm-up step failed for %s: %s", sym, r)
 
-            # Pull breaking headlines & run immediate prediction on latest bar if available
             await self._pull_quick_news_and_predict(sym)
 
             if self.dashboard is not None:
                 self.dashboard.notify_symbol_loaded(sym)
 
-            # Trigger Loop 1 LLM dossier in the background if enabled
             if self.dossier_engine is not None:
                 try:
                     await self.dossier_engine.refresh_symbol(sym)
@@ -234,20 +393,20 @@ class TradingApp:
             except Exception as exc:
                 logger.debug("Quick news pull skipped for %s: %s", sym, exc)
 
-        if self.predictor is not None and self.storage is not None:
+        if self.predictor is not None and self.storage is not None and not self._retrain_active:
             bars = await asyncio.to_thread(self.storage.get_recent_bars, sym, 5)
             if not bars.empty:
                 latest_ts = bars.iloc[-1]["ts"]
                 await asyncio.to_thread(self.predictor.predict_bar, sym, latest_ts, True)
 
     # ------------------------------------------------------------------
-    # 2. Event Fan-Out Handlers (Engines <-> GUI)
+    # 3. Event Fan-Out Handlers (Engines <-> GUI)
     # ------------------------------------------------------------------
 
     async def _on_bar_close(self, symbol: str, bar_dict: dict[str, Any]) -> None:
         if self.dashboard is not None:
             self.dashboard.on_bar_close(symbol, bar_dict)
-        if self.predictor is not None:
+        if self.predictor is not None and not self._retrain_active:
             await self.predictor.handle_bar_close(symbol, bar_dict)
 
     async def _on_prediction(self, symbol: str, prediction: dict[str, Any]) -> None:
@@ -265,7 +424,7 @@ class TradingApp:
             self.dashboard.on_dossier_updated(symbol, snapshot)
 
     # ------------------------------------------------------------------
-    # 3. Initialization & Parallel Startup Warm-Up
+    # 4. Initialization & Parallel Startup Warm-Up
     # ------------------------------------------------------------------
 
     def _initialize_components(self) -> None:
@@ -314,6 +473,7 @@ class TradingApp:
             config=cfg.predictor,
             sentiment_scorer=self.sentiment_scorer,
             feature_builder_fn=bound_feature_builder,
+            feature_config=cfg.feature,
             on_prediction=self._on_prediction,
         )
 
@@ -378,7 +538,6 @@ class TradingApp:
                 if isinstance(res, Exception):
                     logger.warning("Startup warm-up step reported an error: %s", res)
 
-        # Generate an immediate prediction on the latest warm-up bar if model is present.
         if self.predictor is not None and self.storage is not None:
             for sym in self.cfg.target_symbols:
                 bars = await asyncio.to_thread(self.storage.get_recent_bars, sym, 5)
@@ -391,7 +550,7 @@ class TradingApp:
             self.dashboard.notify_symbol_loaded(self.cfg.target_symbols[0])
 
     # ------------------------------------------------------------------
-    # 4. Supervised Async Execution & Graceful Teardown
+    # 5. Supervised Async Execution & Graceful Teardown
     # ------------------------------------------------------------------
 
     async def _supervise(self, name: str, coro: Any) -> None:
@@ -408,6 +567,7 @@ class TradingApp:
     async def run(self) -> None:
         self._loop = asyncio.get_running_loop()
         self._shutdown_event = asyncio.Event()
+        self._retrain_lock = asyncio.Lock()
 
         if not self.cfg.alpaca_api_key or not self.cfg.alpaca_secret_key:
             msg = "ALPACA_API_KEY and ALPACA_SECRET_KEY must be set in .env before running."
@@ -452,19 +612,18 @@ class TradingApp:
             elif self.dashboard is not None:
                 self.dashboard.set_status("LLM", "OFF")
 
+            if self.predictor is not None:
+                tasks.append(
+                    asyncio.create_task(
+                        self._supervise("Radar", self._radar_scan_loop()),
+                        name="worker_pool_radar",
+                    )
+                )
+
             logger.info("All background workers started (%d active tasks).", len(tasks))
 
-            shutdown_waiter = asyncio.create_task(
-                self._shutdown_event.wait(), name="shutdown_waiter"
-            )
-            done, _ = await asyncio.wait(
-                tasks + [shutdown_waiter], return_when=asyncio.FIRST_COMPLETED
-            )
-            if shutdown_waiter in done:
-                pass
-            else:
-                shutdown_waiter.cancel()
-
+            # Keep storage and healthy workers alive until the GUI closes or Ctrl+C fires.
+            await self._shutdown_event.wait()
             await self._stop_workers(tasks)
         finally:
             self._cleanup_resources()
@@ -489,6 +648,12 @@ class TradingApp:
                 await asyncio.gather(*pending, return_exceptions=True)
 
     def _cleanup_resources(self) -> None:
+        if self.dashboard is not None:
+            try:
+                self.dashboard.detach_backend()
+            except Exception:
+                pass
+
         if self.sentiment_scorer is not None:
             try:
                 self.sentiment_scorer.unload()
@@ -546,7 +711,6 @@ def parse_args() -> argparse.Namespace:
 
 def _run_with_gui(cfg: AppConfig, args: argparse.Namespace) -> None:
     """Launch CustomTkinter GUI on main thread + TradingApp asyncio in background thread."""
-    # Keep console clean when GUI is active (full logs go to logs/trading_ai.log + GUI footer).
     _configure_logging(
         log_file=cfg.log_file,
         level_name=args.log_level or cfg.log_level,
@@ -561,6 +725,7 @@ def _run_with_gui(cfg: AppConfig, args: argparse.Namespace) -> None:
         config=cfg.dashboard,
         on_select_symbol=lambda sym: app_holder["app"].submit_select_symbol(sym),
         on_manual_refresh=lambda sym: app_holder["app"].submit_manual_refresh(sym),
+        on_retrain=lambda: app_holder["app"].submit_retrain_model(),
         on_window_close=lambda: app_holder["app"].request_shutdown("window_closed"),
     )
 
@@ -586,7 +751,6 @@ def _run_with_gui(cfg: AppConfig, args: argparse.Namespace) -> None:
     )
     backend_thread.start()
 
-    # Handle Ctrl+C / PyCharm Stop cleanly from the main thread.
     def _sig_handler(signum: int, _frame: Any) -> None:
         sig_name = signal.Signals(signum).name
         app.request_shutdown(sig_name)

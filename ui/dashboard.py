@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 import tkinter as tk
 from collections import deque
 from dataclasses import dataclass, field
@@ -14,6 +15,13 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import customtkinter as ctk
 import pandas as pd
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
+
+try:
+    import winsound
+except ImportError:
+    winsound = None  # type: ignore[assignment]
 
 from data.storage import StorageManager
 from engines.sentiment_scorer import SentimentScorer, compute_decayed_sentiment_features
@@ -104,7 +112,6 @@ def _next_5m_refresh_utc(
 class DashboardConfig:
     """Settings for the desktop GUI (keeps full compatibility with config.py)."""
 
-    # Retained fields from original config.py so zero edits are needed there
     refresh_per_second: float = 1.5
     storage_sync_seconds: float = 2.0
     history_rows: int = 10
@@ -113,9 +120,8 @@ class DashboardConfig:
     use_alt_screen: bool = False
     intercept_root_logs: bool = True
 
-    # GUI-specific defaults
-    update_interval_seconds: int = 300       # 5-minute cadence
-    bar_close_buffer_seconds: int = 8        # Wait 8s past :00/:05 for LightGBM write
+    update_interval_seconds: int = 300
+    bar_close_buffer_seconds: int = 8
     window_geometry: str = "1320x840"
     quick_pick_symbols: tuple[str, ...] = DEFAULT_QUICK_PICKS
 
@@ -132,6 +138,8 @@ class _SymbolViewData:
     social_summary: list[dict[str, Any]] = field(default_factory=list)
     dossier: Optional[dict[str, Any]] = None
     last_shock: Optional[dict[str, Any]] = None
+    accuracy_stats: dict[str, Any] = field(default_factory=dict)
+    radar_signals: list[dict[str, Any]] = field(default_factory=list)
     synced_at: Optional[datetime] = None
 
 
@@ -172,6 +180,7 @@ class StockDashboardGUI:
         on_select_symbol: Optional[Callable[[str], None]] = None,
         on_manual_refresh: Optional[Callable[[str], None]] = None,
         on_window_close: Optional[Callable[[], None]] = None,
+        on_retrain: Optional[Callable[[], None]] = None,
     ) -> None:
         self._storage = storage
         self._sentiment_scorer = sentiment_scorer
@@ -179,13 +188,13 @@ class StockDashboardGUI:
         self._on_select_symbol = on_select_symbol
         self._on_manual_refresh = on_manual_refresh
         self._on_window_close = on_window_close
+        self._on_retrain = on_retrain
 
         initial_syms = [s.strip().upper() for s in symbols if s and s.strip()]
         if not initial_syms:
             initial_syms = ["NVDA"]
 
         self.active_symbol = initial_syms[0]
-        # Merge configured targets first, then quick-pick tickers without duplicates.
         self._dropdown_symbols: list[str] = list(
             dict.fromkeys(initial_syms + list(self.config.quick_pick_symbols))
         )
@@ -193,6 +202,7 @@ class StockDashboardGUI:
         self._lock = threading.Lock()
         self._closed = False
         self._fetch_in_progress = False
+        self._refresh_queued = False
         self._backend_ready = storage is not None
         self._next_refresh_at = _next_5m_refresh_utc(
             _utc_now(),
@@ -211,6 +221,10 @@ class StockDashboardGUI:
             maxlen=max(4, self.config.log_buffer_size)
         )
         self._log_handler = DashboardLogHandler(self._log_lines, self._lock)
+        self._retraining = False
+        self._alerts_enabled = True
+        self._last_alert_key = ""
+        self._radar_signals: list[dict[str, Any]] = []
         self._root: Optional[ctk.CTk] = None
 
     # ------------------------------------------------------------------
@@ -231,6 +245,19 @@ class StockDashboardGUI:
         self.add_event("Engines initialized — loading initial stock snapshot.")
         self._schedule_on_main(lambda: self.trigger_refresh(reset_timer=True))
 
+    def detach_backend(self) -> None:
+        """Block new GUI reads and wait briefly for any in-flight DuckDB query to finish."""
+        with self._lock:
+            self._backend_ready = False
+            self._storage = None
+
+        deadline = time.monotonic() + 1.5
+        while time.monotonic() < deadline:
+            with self._lock:
+                if not self._fetch_in_progress:
+                    break
+            time.sleep(0.05)
+
     def set_status(self, component: str, state: str) -> None:
         with self._lock:
             self._status_flags[component] = state
@@ -243,12 +270,13 @@ class StockDashboardGUI:
     def on_bar_close(self, symbol: str, bar_dict: dict[str, Any]) -> None:
         self.set_status("Market", "LIVE")
         if symbol.upper() == self.active_symbol:
-            # New 5m bar just landed; refresh right after predictor finishes.
             self._schedule_on_main(lambda: self._schedule_delayed_refresh(delay_ms=2000))
 
     def on_prediction(self, symbol: str, prediction: dict[str, Any]) -> None:
         ms = float(prediction.get("latency_ms") or 0.0)
         self.set_status("Model", f"OK ({ms:.0f}ms)")
+        if str(prediction.get("confidence_tier", "")).upper() == "HIGH":
+            self._play_alert_chime(f"pred:{symbol}:{prediction.get('bar_ts')}", is_shock=False)
         if symbol.upper() == self.active_symbol:
             self._schedule_on_main(lambda: self.trigger_refresh(reset_timer=True))
 
@@ -263,6 +291,7 @@ class StockDashboardGUI:
         with self._lock:
             self._shocks[sym] = dict(shock_payload)
             self._status_flags["News"] = "SHOCK"
+        self._play_alert_chime(f"shock:{sym}:{shock_payload.get('triggered_at')}", is_shock=True)
         if sym == self.active_symbol:
             self._schedule_on_main(lambda: self.trigger_refresh(reset_timer=False))
 
@@ -271,6 +300,41 @@ class StockDashboardGUI:
         sym = symbol.upper()
         if sym == self.active_symbol:
             self._schedule_on_main(lambda: self.trigger_refresh(reset_timer=False))
+
+    def on_radar_updated(self, signals: list[dict[str, Any]]) -> None:
+        with self._lock:
+            self._radar_signals = [dict(s) for s in signals]
+        self._schedule_on_main(lambda s=list(signals): self._render_radar_strip(s))
+
+    def set_retraining_state(self, active: bool, message: str = "") -> None:
+        with self._lock:
+            self._retraining = active
+        if message:
+            self.add_event(message)
+        self._schedule_on_main(lambda a=active: self._update_retrain_button(a))
+
+    def _play_alert_chime(self, key: str, is_shock: bool = False) -> None:
+        if not self._alerts_enabled or winsound is None:
+            return
+        with self._lock:
+            if key == self._last_alert_key:
+                return
+            self._last_alert_key = key
+
+        def _beep() -> None:
+            try:
+                if is_shock:
+                    winsound.Beep(1040, 140)
+                    winsound.Beep(1320, 160)
+                else:
+                    winsound.Beep(880, 150)
+            except Exception:
+                try:
+                    winsound.MessageBeep(winsound.MB_ICONASTERISK)
+                except Exception:
+                    pass
+
+        threading.Thread(target=_beep, daemon=True).start()
 
     def request_close(self) -> None:
         """Thread-safe programmatic close (e.g., on Ctrl+C from PyCharm)."""
@@ -320,20 +384,17 @@ class StockDashboardGUI:
         self._font_small = ctk.CTkFont(family="Segoe UI", size=11)
         self._font_mono = ctk.CTkFont(family="Consolas", size=12)
 
-        # Grid weights for root window
+        # Grid weights (row 0: top bar, row 1: radar strip, row 2: body, row 3: footer)
         root.grid_columnconfigure(0, weight=1)
-        root.grid_rowconfigure(1, weight=1)
+        root.grid_rowconfigure(2, weight=1)
 
         # === TOP CONTROL BAR ===
         top = ctk.CTkFrame(root, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
-        top.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 8))
-        top.grid_columnconfigure(4, weight=1)
+        top.grid(row=0, column=0, sticky="ew", padx=12, pady=(12, 6))
+        top.grid_columnconfigure(6, weight=1)
 
         ctk.CTkLabel(
-            top,
-            text="STOCK:",
-            font=self._font_body_bold,
-            text_color=ACCENT_CYAN,
+            top, text="STOCK:", font=self._font_body_bold, text_color=ACCENT_CYAN
         ).grid(row=0, column=0, padx=(14, 6), pady=10)
 
         self._symbol_var = tk.StringVar(value=self.active_symbol)
@@ -341,56 +402,70 @@ class StockDashboardGUI:
             top,
             values=self._dropdown_symbols,
             variable=self._symbol_var,
-            width=130,
+            width=120,
             font=self._font_body_bold,
             command=self._on_combo_selected,
         )
-        self._symbol_combo.grid(row=0, column=1, padx=(0, 8), pady=10)
+        self._symbol_combo.grid(row=0, column=1, padx=(0, 6), pady=10)
         self._symbol_combo.bind("<Return>", lambda _e: self._on_load_clicked())
 
         self._load_btn = ctk.CTkButton(
-            top,
-            text="Load Stock",
-            width=105,
-            font=self._font_body_bold,
-            fg_color="#0284c7",
-            hover_color="#0369a1",
-            command=self._on_load_clicked,
+            top, text="Load", width=72, font=self._font_body_bold,
+            fg_color="#0284c7", hover_color="#0369a1", command=self._on_load_clicked,
         )
-        self._load_btn.grid(row=0, column=2, padx=(0, 8), pady=10)
+        self._load_btn.grid(row=0, column=2, padx=(0, 6), pady=10)
 
         self._refresh_btn = ctk.CTkButton(
-            top,
-            text="Refresh Now",
-            width=110,
-            font=self._font_body,
-            fg_color="#334155",
-            hover_color="#475569",
-            command=self._on_refresh_clicked,
+            top, text="Refresh", width=80, font=self._font_body,
+            fg_color="#334155", hover_color="#475569", command=self._on_refresh_clicked,
         )
-        self._refresh_btn.grid(row=0, column=3, padx=(0, 12), pady=10)
+        self._refresh_btn.grid(row=0, column=3, padx=(0, 6), pady=10)
 
-        # Status pills container
+        self._retrain_btn = ctk.CTkButton(
+            top, text="Retrain Model", width=116, font=self._font_body_bold,
+            fg_color="#7c3aed", hover_color="#6d28d9", command=self._on_retrain_clicked,
+        )
+        self._retrain_btn.grid(row=0, column=4, padx=(0, 6), pady=10)
+
+        self._alert_btn = ctk.CTkButton(
+            top, text="Alert: ON", width=82, font=self._font_small,
+            fg_color="#14532d", hover_color="#166534", command=self._on_toggle_alerts,
+        )
+        self._alert_btn.grid(row=0, column=5, padx=(0, 10), pady=10)
+
         self._status_bar_label = ctk.CTkLabel(
-            top,
-            text="Market: INIT  |  News: INIT  |  LLM: INIT  |  Model: INIT",
+            top, text="Market: INIT  |  News: INIT  |  LLM: INIT  |  Model: INIT",
+            font=self._font_small, text_color=TEXT_MUTED,
+        )
+        self._status_bar_label.grid(row=0, column=6, sticky="w", padx=4, pady=10)
+
+        self._countdown_label = ctk.CTkLabel(
+            top, text="Next 5m update: --:--  |  --:-- ET",
+            font=self._font_body_bold, text_color=ACCENT_CYAN,
+        )
+        self._countdown_label.grid(row=0, column=7, padx=(8, 14), pady=10)
+
+        # === POOL SIGNAL RADAR STRIP (ROW 1) ===
+        radar_bar = ctk.CTkFrame(root, fg_color=BG_CARD, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE)
+        radar_bar.grid(row=1, column=0, sticky="ew", padx=12, pady=(0, 8))
+        radar_bar.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            radar_bar, text="TOP POOL SIGNALS:", font=self._font_small, text_color=ACCENT_CYAN
+        ).grid(row=0, column=0, padx=(12, 8), pady=6)
+
+        self._radar_pills_frame = ctk.CTkFrame(radar_bar, fg_color="transparent")
+        self._radar_pills_frame.grid(row=0, column=1, sticky="w", padx=(0, 12), pady=4)
+        ctk.CTkLabel(
+            self._radar_pills_frame,
+            text="Scanning 20-stock pool...",
             font=self._font_small,
             text_color=TEXT_MUTED,
-        )
-        self._status_bar_label.grid(row=0, column=4, sticky="w", padx=6, pady=10)
+        ).pack(side="left")
 
-        # Clock + 5-minute countdown
-        self._countdown_label = ctk.CTkLabel(
-            top,
-            text="Next 5m update: --:--  |  --:-- ET",
-            font=self._font_body_bold,
-            text_color=ACCENT_CYAN,
-        )
-        self._countdown_label.grid(row=0, column=5, padx=(8, 14), pady=10)
-
-        # === MAIN 2-COLUMN BODY ===
+        # === MAIN 2-COLUMN BODY (ROW 2) ===
         body = ctk.CTkFrame(root, fg_color="transparent")
-        body.grid(row=1, column=0, sticky="nsew", padx=12, pady=0)
+        body.grid(row=2, column=0, sticky="nsew", padx=12, pady=0)
         body.grid_columnconfigure(0, weight=1, uniform="col")
         body.grid_columnconfigure(1, weight=1, uniform="col")
         body.grid_rowconfigure(0, weight=1)
@@ -406,24 +481,15 @@ class StockDashboardGUI:
         right_col.grid_rowconfigure(0, weight=3)
         right_col.grid_rowconfigure(1, weight=2)
 
-        # --- LEFT TOP: 5-Minute Direction Prediction Card ---
         self._build_prediction_card(left_col)
-
-        # --- LEFT MIDDLE: Intraday Price & Sentiment Velocity Card ---
         self._build_market_sentiment_card(left_col)
-
-        # --- LEFT BOTTOM: Recent 5-Minute Forecast History ---
         self._build_history_card(left_col)
-
-        # --- RIGHT TOP: Loop 1 Company Dossier Card ---
         self._build_dossier_card(right_col)
-
-        # --- RIGHT BOTTOM: Live Scored Headlines Card ---
         self._build_headlines_card(right_col)
 
-        # === FOOTER STATUS BAR ===
+        # === FOOTER STATUS BAR (ROW 3) ===
         footer = ctk.CTkFrame(root, fg_color=BG_CARD, corner_radius=8, border_width=1, border_color=BORDER_SUBTLE)
-        footer.grid(row=2, column=0, sticky="ew", padx=12, pady=(8, 12))
+        footer.grid(row=3, column=0, sticky="ew", padx=12, pady=(8, 12))
         footer.grid_columnconfigure(0, weight=1)
 
         self._footer_log_label = ctk.CTkLabel(
@@ -473,7 +539,6 @@ class StockDashboardGUI:
         )
         self._pred_bar_meta.grid(row=0, column=1, sticky="e")
 
-        # Main callout badge row
         callout = ctk.CTkFrame(card, fg_color=BG_ROW, corner_radius=8)
         callout.grid(row=1, column=0, sticky="ew", padx=14, pady=6)
         callout.grid_columnconfigure(1, weight=1)
@@ -511,9 +576,8 @@ class StockDashboardGUI:
         )
         self._driver_label.pack(anchor="w", pady=(2, 0))
 
-        # Probability bars
         probs_frame = ctk.CTkFrame(card, fg_color="transparent")
-        probs_frame.grid(row=2, column=0, sticky="ew", padx=14, pady=(4, 10))
+        probs_frame.grid(row=2, column=0, sticky="ew", padx=14, pady=(4, 8))
         probs_frame.grid_columnconfigure(1, weight=1)
 
         self._prob_bars: dict[str, ctk.CTkProgressBar] = {}
@@ -556,6 +620,19 @@ class StockDashboardGUI:
             pct.grid(row=idx, column=2, pady=3, sticky="e")
             self._prob_pct_labels[key] = pct
 
+        self._scorecard_label = ctk.CTkLabel(
+            card,
+            text="Live 7d Accuracy: waiting for graded bars...",
+            font=self._font_small,
+            fg_color=BG_ROW,
+            text_color=TEXT_MUTED,
+            corner_radius=6,
+            anchor="w",
+            padx=10,
+            height=26,
+        )
+        self._scorecard_label.grid(row=3, column=0, sticky="ew", padx=14, pady=(0, 10))
+
     def _build_market_sentiment_card(self, parent: ctk.CTkFrame) -> None:
         card = ctk.CTkFrame(parent, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
         card.grid(row=1, column=0, sticky="ew", pady=(0, 8))
@@ -570,7 +647,6 @@ class StockDashboardGUI:
             anchor="w",
         ).grid(row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(10, 6))
 
-        # Left metrics: Price / VWAP / Volume
         left_box = ctk.CTkFrame(card, fg_color=BG_ROW, corner_radius=8)
         left_box.grid(row=1, column=0, sticky="nsew", padx=(14, 6), pady=(0, 12))
 
@@ -593,7 +669,6 @@ class StockDashboardGUI:
         )
         self._mkt_details_label.pack(anchor="w", padx=12, pady=(0, 10))
 
-        # Right metrics: Decayed Sentiment Velocity + Social
         right_box = ctk.CTkFrame(card, fg_color=BG_ROW, corner_radius=8)
         right_box.grid(row=1, column=1, sticky="nsew", padx=(6, 14), pady=(0, 12))
 
@@ -620,28 +695,43 @@ class StockDashboardGUI:
         card = ctk.CTkFrame(parent, fg_color=BG_CARD, corner_radius=10, border_width=1, border_color=BORDER_SUBTLE)
         card.grid(row=2, column=0, sticky="nsew")
         card.grid_columnconfigure(0, weight=1)
-        card.grid_rowconfigure(2, weight=1)
+        card.grid_rowconfigure(0, weight=1)
 
-        ctk.CTkLabel(
+        tabs = ctk.CTkTabview(
             card,
-            text="Recent 5-Minute Forecasts",
-            font=self._font_section,
-            text_color=TEXT_PRIMARY,
-            anchor="w",
-        ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 4))
+            fg_color=BG_CARD,
+            segmented_button_fg_color=BG_APP,
+            segmented_button_selected_color="#0284c7",
+            segmented_button_unselected_color=BG_ROW,
+        )
+        tabs.grid(row=0, column=0, sticky="nsew", padx=10, pady=(4, 10))
 
-        # Table header
+        tab_graph = tabs.add("Forecast Graph")
+        tab_table = tabs.add("History Table")
+
+        tab_graph.grid_columnconfigure(0, weight=1)
+        tab_graph.grid_rowconfigure(0, weight=1)
+
+        self._chart_fig = Figure(figsize=(5.4, 2.3), dpi=96, facecolor=BG_APP)
+        self._chart_ax = self._chart_fig.add_subplot(111)
+        self._chart_ax.set_facecolor(BG_APP)
+        self._chart_canvas = FigureCanvasTkAgg(self._chart_fig, master=tab_graph)
+        self._chart_canvas.get_tk_widget().grid(row=0, column=0, sticky="nsew", padx=2, pady=2)
+
+        tab_table.grid_columnconfigure(0, weight=1)
+        tab_table.grid_rowconfigure(1, weight=1)
+
         hdr = ctk.CTkLabel(
-            card,
-            text=f"{'Bar ET':<9} {'Call':<5} {'Tier':<9} {'Up / Flat / Down':<19} Top Driver",
+            tab_table,
+            text=f"{'Bar ET':<9} {'Call':<5} {'Tier':<8} {'Res':<4} {'Up/Flat/Dn':<17} Top Driver",
             font=self._font_mono,
             text_color=TEXT_MUTED,
             anchor="w",
         )
-        hdr.grid(row=1, column=0, sticky="ew", padx=14, pady=(0, 2))
+        hdr.grid(row=0, column=0, sticky="ew", padx=6, pady=(2, 2))
 
-        self._history_scroll = ctk.CTkScrollableFrame(card, fg_color=BG_APP, corner_radius=6)
-        self._history_scroll.grid(row=2, column=0, sticky="nsew", padx=12, pady=(2, 12))
+        self._history_scroll = ctk.CTkScrollableFrame(tab_table, fg_color=BG_APP, corner_radius=6)
+        self._history_scroll.grid(row=1, column=0, sticky="nsew", padx=2, pady=2)
         self._history_scroll.grid_columnconfigure(0, weight=1)
 
     def _build_dossier_card(self, parent: ctk.CTkFrame) -> None:
@@ -672,7 +762,6 @@ class StockDashboardGUI:
         )
         self._dossier_meta.grid(row=0, column=1, sticky="e")
 
-        # Macro bias bar
         bias_row = ctk.CTkFrame(card, fg_color=BG_ROW, corner_radius=6)
         bias_row.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 6))
         bias_row.grid_columnconfigure(1, weight=1)
@@ -703,7 +792,6 @@ class StockDashboardGUI:
         )
         self._bias_val_label.grid(row=0, column=2, padx=(4, 10), pady=6)
 
-        # Scrollable summary + catalysts + risks
         self._dossier_scroll = ctk.CTkScrollableFrame(card, fg_color=BG_APP, corner_radius=6)
         self._dossier_scroll.grid(row=2, column=0, sticky="nsew", padx=12, pady=(2, 12))
         self._dossier_scroll.grid_columnconfigure(0, weight=1)
@@ -749,14 +837,13 @@ class StockDashboardGUI:
             anchor="w",
             padx=10,
         )
-        # Hidden until a shock triggers
 
         self._headlines_scroll = ctk.CTkScrollableFrame(card, fg_color=BG_APP, corner_radius=6)
         self._headlines_scroll.grid(row=2, column=0, sticky="nsew", padx=12, pady=(4, 12))
         self._headlines_scroll.grid_columnconfigure(0, weight=1)
 
     # ------------------------------------------------------------------
-    # 3. User Actions (Stock Selection & Manual Refresh)
+    # 3. User Actions (Stock Selection, Manual Refresh, Retrain, Charts)
     # ------------------------------------------------------------------
 
     def _on_combo_selected(self, choice: str) -> None:
@@ -798,6 +885,132 @@ class StockDashboardGUI:
                 self.add_event(f"Manual backend refresh error: {exc}", level="WARNING")
         self.trigger_refresh(reset_timer=True)
 
+    def _on_retrain_clicked(self) -> None:
+        if self._retraining:
+            self.add_event("Retraining is already in progress.")
+            return
+        if self._on_retrain is None:
+            self.add_event("Retrain hook is not connected.", level="WARNING")
+            return
+        self.set_retraining_state(True, "Starting gated model retraining (unloading Ollama VRAM)...")
+        try:
+            self._on_retrain()
+        except Exception as exc:
+            self.set_retraining_state(False, f"Failed to start retraining: {exc}")
+
+    def _update_retrain_button(self, active: bool) -> None:
+        if self._closed:
+            return
+        if active:
+            self._retrain_btn.configure(text="Training...", state="disabled", fg_color="#4c1d95")
+        else:
+            self._retrain_btn.configure(text="Retrain Model", state="normal", fg_color="#7c3aed")
+
+    def _on_toggle_alerts(self) -> None:
+        self._alerts_enabled = not self._alerts_enabled
+        if self._alerts_enabled:
+            self._alert_btn.configure(text="Alert: ON", fg_color="#14532d", hover_color="#166534")
+        else:
+            self._alert_btn.configure(text="Alert: OFF", fg_color="#334155", hover_color="#475569")
+
+    def _render_radar_strip(self, signals: list[dict[str, Any]]) -> None:
+        if self._closed:
+            return
+        for w in self._radar_pills_frame.winfo_children():
+            w.destroy()
+        if not signals:
+            ctk.CTkLabel(
+                self._radar_pills_frame,
+                text="No pool signals yet — waiting for next 5m scan.",
+                font=self._font_small,
+                text_color=TEXT_MUTED,
+            ).pack(side="left")
+            return
+
+        for sig in signals[:5]:
+            sym = str(sig.get("symbol", "")).upper()
+            cls = str(sig.get("predicted_class", "FLAT")).upper()
+            tier = str(sig.get("confidence_tier", "LOW")).upper()
+            p_best = max(float(sig.get("p_up", 0.0)), float(sig.get("p_down", 0.0))) * 100.0
+            bg = "#15803d" if (cls == "UP" and tier != "LOW") else (
+                "#b91c1c" if (cls == "DOWN" and tier != "LOW") else "#334155"
+            )
+            label = f"{sym} {cls} {p_best:.0f}% [{tier[:3]}]"
+            ctk.CTkButton(
+                self._radar_pills_frame,
+                text=label,
+                height=24,
+                width=128,
+                font=self._font_small,
+                fg_color=bg,
+                hover_color="#0284c7",
+                command=lambda s=sym: self._switch_symbol(s),
+            ).pack(side="left", padx=(0, 6))
+
+    def _redraw_forecast_chart(self, recent_preds: list[dict[str, Any]]) -> None:
+        ax = self._chart_ax
+        ax.clear()
+        ax.set_facecolor(BG_APP)
+
+        if not recent_preds:
+            ax.text(
+                0.5, 0.5, "Waiting for 5-minute forecast history...",
+                color=TEXT_MUTED, ha="center", va="center", fontsize=10,
+                transform=ax.transAxes,
+            )
+            ax.set_xticks([])
+            ax.set_yticks([])
+            for sp in ax.spines.values():
+                sp.set_visible(False)
+            self._chart_canvas.draw_idle()
+            return
+
+        ordered = list(reversed(recent_preds[:24]))
+        xs = list(range(len(ordered)))
+        p_up = [float(r.get("p_up", 0.0)) * 100.0 for r in ordered]
+        p_dn = [float(r.get("p_down", 0.0)) * 100.0 for r in ordered]
+        labels = [_fmt_et(r.get("bar_ts")).replace(" ET", "") for r in ordered]
+
+        ax.plot(xs, p_up, color=ACCENT_GREEN, linewidth=2.0, marker="o", markersize=3.5, label="P(UP)")
+        ax.plot(xs, p_dn, color=ACCENT_RED, linewidth=2.0, marker="o", markersize=3.5, label="P(DOWN)")
+        ax.fill_between(xs, p_up, p_dn, where=[u >= d for u, d in zip(p_up, p_dn)], color=ACCENT_GREEN, alpha=0.10)
+        ax.fill_between(xs, p_up, p_dn, where=[d > u for u, d in zip(p_up, p_dn)], color=ACCENT_RED, alpha=0.10)
+
+        for i, row in enumerate(ordered):
+            hit = row.get("is_hit")
+            tier = str(row.get("confidence_tier", "LOW")).upper()
+            if pd.notna(hit) and tier in ("MODERATE", "HIGH"):
+                y_val = p_up[i] if str(row.get("predicted_class", "")).upper() == "UP" else p_dn[i]
+                ax.scatter(
+                    [i], [y_val],
+                    s=42,
+                    color="#4ade80" if bool(hit) else "#fb7185",
+                    edgecolors="#ffffff",
+                    linewidths=0.8,
+                    zorder=5,
+                )
+
+        ax.axhline(52.0, color=ACCENT_CYAN, linestyle="--", linewidth=0.9, alpha=0.6)
+        ax.axhline(60.0, color=ACCENT_AMBER, linestyle=":", linewidth=1.0, alpha=0.75)
+
+        ax.set_ylim(0, 100)
+        ax.set_ylabel("Prob %", color=TEXT_MUTED, fontsize=8)
+        step = max(1, len(xs) // 6)
+        ax.set_xticks(xs[::step])
+        ax.set_xticklabels(labels[::step], color=TEXT_MUTED, fontsize=7.5)
+        ax.tick_params(axis="y", colors=TEXT_MUTED, labelsize=7.5)
+        ax.grid(color=BORDER_SUBTLE, linestyle="-", linewidth=0.5, alpha=0.45)
+        for sp in ("top", "right"):
+            ax.spines[sp].set_visible(False)
+        for sp in ("left", "bottom"):
+            ax.spines[sp].set_color(BORDER_SUBTLE)
+        ax.legend(
+            loc="upper left", frameon=False, fontsize=7.5,
+            labelcolor=TEXT_PRIMARY, ncol=2,
+        )
+        self._chart_fig.tight_layout(pad=0.6)
+        self._chart_canvas.draw_idle()
+
     # ------------------------------------------------------------------
     # 4. Non-Blocking DuckDB Fetch & 5-Minute Clock Loop
     # ------------------------------------------------------------------
@@ -815,9 +1028,13 @@ class StockDashboardGUI:
             )
 
         with self._lock:
-            if not self._backend_ready or self._storage is None or self._fetch_in_progress:
+            if not self._backend_ready or self._storage is None:
+                return
+            if self._fetch_in_progress:
+                self._refresh_queued = True
                 return
             self._fetch_in_progress = True
+            self._refresh_queued = False
             sym = self.active_symbol
 
         threading.Thread(
@@ -839,7 +1056,9 @@ class StockDashboardGUI:
 
             now = _utc_now()
             bars = storage.get_recent_bars(symbol, limit=78)
-            preds_df = storage.get_recent_predictions(symbol, limit=self.config.history_rows)
+            preds_df = storage.get_recent_predictions(symbol, limit=max(24, self.config.history_rows))
+            accuracy_stats = storage.get_accuracy_stats(symbol=symbol, lookback_days=7)
+            radar_signals = storage.get_top_latest_signals(limit=5)
             sent_df = storage.get_sentiment_window(symbol, as_of=now, lookback_minutes=960)
             social_df = storage.get_latest_social_metrics(symbol, as_of=now, lookback_hours=24)
             dossier = storage.get_latest_dossier(symbol, as_of=now)
@@ -879,14 +1098,22 @@ class StockDashboardGUI:
                 social_summary=social_summary,
                 dossier=dossier,
                 last_shock=last_shock,
+                accuracy_stats=accuracy_stats,
+                radar_signals=radar_signals,
                 synced_at=now,
             )
             self._schedule_on_main(lambda v=view: self._apply_view(v))
         except Exception as exc:
+            if self._closed or "already closed" in str(exc).lower():
+                return
             self.add_event(f"UI refresh error for {symbol}: {exc}", level="WARNING")
         finally:
             with self._lock:
                 self._fetch_in_progress = False
+                should_rerun = self._refresh_queued
+                self._refresh_queued = False
+            if should_rerun and not self._closed:
+                self._schedule_on_main(lambda: self.trigger_refresh(reset_timer=False))
 
     def _apply_view(self, view: _SymbolViewData) -> None:
         """Render fetched DuckDB snapshot into all widgets (main thread only)."""
@@ -906,7 +1133,7 @@ class StockDashboardGUI:
                 text_color=ACCENT_AMBER,
             )
             self._driver_label.configure(
-                text=f"Train with `pipeline/train_model.py --symbols {view.symbol}` or wait for next 5m bar."
+                text=f"Fetching recent bars & computing initial forecast for {view.symbol}..."
             )
             self._pred_bar_meta.configure(text="Bar: pending")
             for k in ("UP", "FLAT", "DOWN"):
@@ -946,6 +1173,25 @@ class StockDashboardGUI:
             self._prob_pct_labels["UP"].configure(text=f"{p_up * 100.0:5.1f}%")
             self._prob_pct_labels["FLAT"].configure(text=f"{p_flat * 100.0:5.1f}%")
             self._prob_pct_labels["DOWN"].configure(text=f"{p_down * 100.0:5.1f}%")
+
+        st = view.accuracy_stats or {}
+        if st.get("actionable_count", 0) > 0:
+            hi_txt = f" | HIGH Hit: {st['high_hit_rate']:.1f}%" if st.get("high_hit_rate") is not None else ""
+            net_bps = float(st.get("sim_net_bps", 0.0))
+            sc_color = ACCENT_GREEN if net_bps >= 0 else ACCENT_RED
+            self._scorecard_label.configure(
+                text=(
+                    f"Live 7d ({view.symbol}): {st['actionable_hit_rate']:.1f}% Hit "
+                    f"({st['actionable_hits']}/{st['actionable_count']} calls)  |  "
+                    f"Sim Net: {net_bps:+.1f} bps{hi_txt}"
+                ),
+                text_color=sc_color,
+            )
+        else:
+            self._scorecard_label.configure(
+                text=f"Live 7d ({view.symbol}): {st.get('graded_total', 0)} bars graded (0 actionable calls yet)",
+                text_color=TEXT_MUTED,
+            )
 
         # --- 2. Market & Sentiment Card ---
         bar = view.latest_bar
@@ -1011,7 +1257,11 @@ class StockDashboardGUI:
             )
         )
 
-        # --- 3. Forecast History Table ---
+        # --- 3. Forecast Graph, Radar Strip & History Table ---
+        self._redraw_forecast_chart(view.recent_predictions)
+        if view.radar_signals:
+            self._render_radar_strip(view.radar_signals)
+
         for w in self._history_scroll.winfo_children():
             w.destroy()
 
@@ -1026,15 +1276,17 @@ class StockDashboardGUI:
             for row in view.recent_predictions[: self.config.history_rows]:
                 cls = str(row.get("predicted_class", "FLAT")).upper()
                 tier = str(row.get("confidence_tier", "LOW")).upper()
+                hit = row.get("is_hit")
+                res_tag = "WIN" if (pd.notna(hit) and bool(hit)) else ("LOSS" if pd.notna(hit) else "---")
                 c_color = ACCENT_GREEN if cls == "UP" else (ACCENT_RED if cls == "DOWN" else ACCENT_AMBER)
                 probs = (
-                    f"{float(row.get('p_up', 0))*100:4.1f}%/"
-                    f"{float(row.get('p_flat', 0))*100:4.1f}%/"
-                    f"{float(row.get('p_down', 0))*100:4.1f}%"
+                    f"{float(row.get('p_up', 0)) * 100:4.0f}/"
+                    f"{float(row.get('p_flat', 0)) * 100:4.0f}/"
+                    f"{float(row.get('p_down', 0)) * 100:4.0f}%"
                 )
                 line = (
-                    f"{_fmt_et(row.get('bar_ts')):<9} {cls:<5} {tier:<9} "
-                    f"{probs:<19} {str(row.get('top_driver') or 'n/a')[:38]}"
+                    f"{_fmt_et(row.get('bar_ts')):<9} {cls:<5} {tier[:7]:<8} {res_tag:<4} "
+                    f"{probs:<17} {str(row.get('top_driver') or 'n/a')[:32]}"
                 )
                 ctk.CTkLabel(
                     self._history_scroll,
@@ -1258,7 +1510,6 @@ class StockDashboardGUI:
             self._detach_log_handler()
 
 
-# Backward-compatible alias
 LiveDashboard = StockDashboardGUI
 
 

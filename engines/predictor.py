@@ -387,7 +387,6 @@ class FiveMinutePredictor:
         as_of: datetime,
     ) -> tuple[tuple[float, float, float], str]:
         """Run System 1 Transformer-SSM forward pass + fast last-step saliency driver."""
-        # Pull raw sentiment events covering the full sequence window + decay tail.
         window_minutes = bundle.seq_len * self.config.bar_duration_minutes + 960
         sent_events_df = self.storage.get_sentiment_window(
             symbol=symbol,
@@ -410,7 +409,6 @@ class FiveMinutePredictor:
             config=self.feature_config,
         )
 
-        # Align columns to checkpoint order and standardize with training stats.
         aligned = np.empty((bundle.seq_len, len(bundle.feature_columns)), dtype=np.float64)
         for idx, col in enumerate(bundle.feature_columns):
             if col in win_df.columns:
@@ -439,7 +437,6 @@ class FiveMinutePredictor:
         p_flat = float(probs[bundle.class_index_map["FLAT"]])
         p_up = float(probs[bundle.class_index_map["UP"]])
 
-        # Fast top-driver attribution from standardized last-bar feature magnitude.
         last_z = normed[-1]
         top_k = max(1, int(self.config.top_drivers_count))
         top_idx = np.argsort(np.abs(last_z))[::-1][:top_k]
@@ -527,7 +524,7 @@ class FiveMinutePredictor:
         return "n/a"
 
     # ------------------------------------------------------------------
-    # 4. Unified Inference Entry Point
+    # 4. Unified Inference Entry Point & Pool Radar Scanner
     # ------------------------------------------------------------------
 
     def predict_bar(
@@ -540,7 +537,12 @@ class FiveMinutePredictor:
         started = time.perf_counter()
         backend = self.config.model_backend.lower()
 
-        if self.config.auto_reload_models:
+        if sym not in self.target_symbols:
+            self.target_symbols.append(sym)
+
+        if self.config.auto_reload_models or (
+            sym not in self._lgbm_bundles and sym not in self._ssm_bundles
+        ):
             self.load_model(sym, force=False)
 
         lgbm_bundle = self._lgbm_bundles.get(sym) if backend in ("auto", "lgbm", "ensemble") else None
@@ -553,7 +555,6 @@ class FiveMinutePredictor:
         bar_start_utc = _ensure_utc(bar_ts)
         as_of = bar_start_utc + timedelta(minutes=self.config.bar_duration_minutes)
 
-        # Ensure we pull enough bars for both technical warm-up and SSM sequence length.
         needed_bars = max(self.config.bars_lookback, (ssm_bundle.seq_len + 40) if ssm_bundle else 0)
         target_bars = self.storage.get_recent_bars(sym, limit=needed_bars)
         if target_bars.empty:
@@ -596,7 +597,6 @@ class FiveMinutePredictor:
                 ssm_bundle, sym, target_bars, bench_bars, social_df, dossier, as_of
             )
 
-        # Blend or select probabilities
         if lgbm_probs is not None and ssm_probs is not None:
             w_ssm = max(0.0, min(1.0, float(self.config.ensemble_ssm_weight)))
             w_lgbm = 1.0 - w_ssm
@@ -680,6 +680,17 @@ class FiveMinutePredictor:
         if sym not in self.target_symbols:
             return None
 
+        try:
+            await asyncio.to_thread(
+                self.storage.grade_predictions_for_symbol,
+                sym,
+                self.feature_config.dead_zone_atr_mult,
+                self.feature_config.min_dead_zone_pct,
+                self.feature_config.max_label_gap_minutes,
+            )
+        except Exception as exc:
+            logger.debug("Outcome grading skipped for %s: %s", sym, exc)
+
         result = await asyncio.to_thread(self.predict_bar, sym, bar_dict["ts"], True)
         if result is None:
             return None
@@ -693,3 +704,55 @@ class FiveMinutePredictor:
                 logger.exception("on_prediction callback failed for %s: %s", sym, exc)
 
         return result
+
+    def scan_pool_signals(
+        self,
+        symbols: Sequence[str],
+        persist: bool = True,
+        top_n: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Grade & score the latest 5m bar across the full multi-ticker pool for the Radar."""
+        results: list[dict[str, Any]] = []
+        tier_rank = {"HIGH": 3, "MODERATE": 2, "LOW": 1}
+
+        for raw_sym in symbols:
+            sym = raw_sym.strip().upper()
+            if not sym:
+                continue
+            try:
+                if sym not in self.target_symbols:
+                    self.target_symbols.append(sym)
+                self.load_model(sym, force=False)
+
+                self.storage.grade_predictions_for_symbol(
+                    sym,
+                    dead_zone_atr_mult=self.feature_config.dead_zone_atr_mult,
+                    min_dead_zone_pct=self.feature_config.min_dead_zone_pct,
+                    max_gap_minutes=self.feature_config.max_label_gap_minutes,
+                )
+                bars = self.storage.get_recent_bars(sym, limit=3)
+                if bars.empty:
+                    continue
+                latest_ts = pd.to_datetime(bars.iloc[-1]["ts"], utc=True).to_pydatetime()
+
+                existing = self.storage.get_recent_predictions(sym, limit=1)
+                if not existing.empty:
+                    prev_ts = pd.to_datetime(existing.iloc[0]["bar_ts"], utc=True).to_pydatetime()
+                    if prev_ts == latest_ts:
+                        results.append(existing.iloc[0].to_dict())
+                        continue
+
+                pred = self.predict_bar(sym, latest_ts, persist=persist)
+                if pred is not None:
+                    results.append(pred)
+            except Exception as exc:
+                logger.debug("Radar scan skipped %s: %s", sym, exc)
+
+        results.sort(
+            key=lambda r: (
+                tier_rank.get(str(r.get("confidence_tier", "LOW")).upper(), 0),
+                max(float(r.get("p_up", 0.0)), float(r.get("p_down", 0.0))),
+            ),
+            reverse=True,
+        )
+        return results[:top_n]
