@@ -663,7 +663,7 @@ def _resolve_device(requested: str) -> torch.device:
     return torch.device(req)
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def _collect_logits(
     model: nn.Module,
     batcher: _IndexedWindowBatcher,
@@ -684,13 +684,16 @@ def _collect_logits(
 
 def _fit_temperature(cal_logits: torch.Tensor, cal_targets: torch.Tensor) -> float:
     """Optimize scalar temperature `T` on calibration logits to minimize NLL."""
+    logits_normal = cal_logits.detach().clone()
+    targets_normal = cal_targets.detach().clone()
+
     log_temp = nn.Parameter(torch.zeros(1, dtype=torch.float32))
     optimizer = torch.optim.LBFGS([log_temp], lr=0.1, max_iter=50)
 
     def _closure() -> torch.Tensor:
         optimizer.zero_grad()
         temp = torch.exp(log_temp).clamp(0.25, 5.0)
-        loss = F.cross_entropy(cal_logits / temp, cal_targets)
+        loss = F.cross_entropy(logits_normal / temp, targets_normal)
         loss.backward()
         return loss
 

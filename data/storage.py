@@ -195,6 +195,15 @@ class StorageManager:
                 """
             )
 
+            # Phase 1 migration: add realized outcome columns safely on existing DuckDB files
+            for ddl in (
+                    "ALTER TABLE predictions_5m ADD COLUMN IF NOT EXISTS actual_ret_5m DOUBLE",
+                    "ALTER TABLE predictions_5m ADD COLUMN IF NOT EXISTS actual_class VARCHAR",
+                    "ALTER TABLE predictions_5m ADD COLUMN IF NOT EXISTS is_hit BOOLEAN",
+                    "ALTER TABLE predictions_5m ADD COLUMN IF NOT EXISTS graded_at TIMESTAMPTZ",
+            ):
+                cur.execute(ddl)
+
     def _init_lancedb_table(self) -> lancedb.table.Table:
         schema = pa.schema(
             [

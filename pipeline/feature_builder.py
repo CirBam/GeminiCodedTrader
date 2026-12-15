@@ -401,8 +401,9 @@ def _compute_social_features_at_timestamps(
         tolerance=pd.Timedelta(hours=config.max_social_age_hours),
     )
 
-    now_log = aligned_now["social_log_mentions"].fillna(0.0).to_numpy(dtype=np.float64)
-    prev_log = aligned_1h["social_log_mentions_1h"].fillna(now_log).to_numpy(dtype=np.float64)
+    now_log_series = aligned_now["social_log_mentions"].fillna(0.0)
+    now_log = now_log_series.to_numpy(dtype=np.float64)
+    prev_log = aligned_1h["social_log_mentions_1h"].fillna(now_log_series).to_numpy(dtype=np.float64)
 
     return pd.DataFrame(
         {
