@@ -21,11 +21,6 @@ from ui.dashboard import DashboardConfig
 PROJECT_ROOT = Path(__file__).resolve().parent
 
 
-# ----------------------------------------------------------------------
-# Environment Parsing Helpers
-# ----------------------------------------------------------------------
-
-
 def _env_str(name: str, default: str = "") -> str:
     val = os.getenv(name)
     return val.strip() if val is not None and val.strip() != "" else default
@@ -33,23 +28,17 @@ def _env_str(name: str, default: str = "") -> str:
 
 def _env_optional_str(name: str) -> Optional[str]:
     val = os.getenv(name)
-    if val is None or val.strip() == "":
-        return None
-    return val.strip()
+    return val.strip() if val is not None and val.strip() != "" else None
 
 
 def _env_int(name: str, default: int) -> int:
     val = os.getenv(name)
-    if val is None or val.strip() == "":
-        return default
-    return int(val.strip())
+    return int(val.strip()) if val is not None and val.strip() != "" else default
 
 
 def _env_float(name: str, default: float) -> float:
     val = os.getenv(name)
-    if val is None or val.strip() == "":
-        return default
-    return float(val.strip())
+    return float(val.strip()) if val is not None and val.strip() != "" else default
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -102,32 +91,23 @@ def _parse_alpaca_feed(raw: str) -> DataFeed:
     return mapping.get(key, DataFeed.IEX)
 
 
-# ----------------------------------------------------------------------
-# Unified Application Configuration
-# ----------------------------------------------------------------------
-
-
 @dataclass(slots=True)
 class AppConfig:
     """Top-level configuration object consumed by `main.py` and offline scripts."""
 
-    # Watchlist & Benchmarks
     target_symbols: tuple[str, ...]
     benchmark_symbols: tuple[str, ...]
 
-    # Storage & Logging Paths
     duckdb_path: Path
     lancedb_dir: Path
     model_dir: Path
     log_file: Path
     log_level: str
 
-    # Hardware & Storage Tuning
     duckdb_memory_limit: str
     duckdb_threads: int
     embedding_dim: int
 
-    # Market Feed Credentials & Live Bar Settings
     alpaca_api_key: str
     alpaca_secret_key: str
     massive_api_key: Optional[str]
@@ -135,7 +115,6 @@ class AppConfig:
     bar_grace_seconds: float
     warmup_days: int
 
-    # Component Sub-Configs (Single Source of Truth)
     text_feeds: TextFeedConfig
     sentiment: SentimentScorerConfig
     dossier: DossierConfig
@@ -145,7 +124,6 @@ class AppConfig:
     dashboard: DashboardConfig
 
     def missing_live_keys(self) -> list[str]:
-        """Return names of required keys missing for full live operation."""
         missing: list[str] = []
         if not self.alpaca_api_key:
             missing.append("ALPACA_API_KEY")
@@ -158,14 +136,12 @@ def load_config(
     env_file: Optional[str | Path] = None,
     symbols_override: Optional[Sequence[str]] = None,
 ) -> AppConfig:
-    """Load `.env`, apply defaults, and construct a synchronized `AppConfig`."""
     dotenv_path = Path(env_file) if env_file is not None else (PROJECT_ROOT / ".env")
     if dotenv_path.is_file():
         load_dotenv(dotenv_path=dotenv_path, override=False)
     else:
         load_dotenv(override=False)
 
-    # --- 1. Watchlist & Benchmarks ---
     if symbols_override:
         cleaned = [s.strip().upper() for s in symbols_override if s and s.strip()]
         target_symbols = tuple(dict.fromkeys(cleaned))
@@ -177,7 +153,6 @@ def load_config(
 
     benchmark_symbols = _env_csv_tuple("BENCHMARK_SYMBOLS", ("SPY", "QQQ"))
 
-    # --- 2. Paths & Hardware Allocation (Ryzen 7 7700X / RTX 5060 Ti 16GB / 64GB RAM) ---
     duckdb_path = _resolve_path(_env_str("DUCKDB_PATH", "data/store/market_state.duckdb"))
     lancedb_dir = _resolve_path(_env_str("LANCEDB_DIR", "data/store/lancedb"))
     model_dir = _resolve_path(_env_str("MODEL_DIR", "models"))
@@ -189,7 +164,6 @@ def load_config(
     lgbm_threads = _env_int("LGBM_THREADS", 8)
     embedding_dim = _env_int("EMBEDDING_DIM", 768)
 
-    # --- 3. Shared Signal, Decay & Confidence Parameters ---
     half_lives = _env_int_tuple("SENTIMENT_HALF_LIVES_MIN", (15, 60, 240))
     sent_vol_window = _env_int("SENTIMENT_VOL_WINDOW_MIN", 60)
     sent_baseline_days = _env_int("SENTIMENT_BASELINE_DAYS", 30)
@@ -199,7 +173,6 @@ def load_config(
     high_conf = _env_float("HIGH_CONFIDENCE_THRESHOLD", 0.60)
     min_dir_margin = _env_float("MIN_DIRECTIONAL_MARGIN", 0.04)
 
-    # --- 4. API Credentials & Market Feed Settings ---
     alpaca_api_key = _env_str("ALPACA_API_KEY", "")
     alpaca_secret_key = _env_str("ALPACA_SECRET_KEY", "")
     massive_api_key = _env_optional_str("MASSIVE_API_KEY")
@@ -207,12 +180,8 @@ def load_config(
     bar_grace_seconds = _env_float("BAR_GRACE_SECONDS", 6.0)
     warmup_days = _env_int("WARMUP_DAYS", 5)
 
-    # --- 5. Sub-Component Configs ---
     text_feeds_cfg = TextFeedConfig(
-        sec_identity=_env_str(
-            "SEC_IDENTITY",
-            "LocalQuantResearch researcher@example.com",
-        ),
+        sec_identity=_env_str("SEC_IDENTITY", "LocalQuantResearch researcher@example.com"),
         finnhub_api_key=_env_optional_str("FINNHUB_API_KEY"),
         marketaux_api_key=_env_optional_str("MARKETAUX_API_KEY"),
         stockgeist_api_key=_env_optional_str("STOCKGEIST_API_KEY"),
@@ -238,8 +207,6 @@ def load_config(
         shock_volume_z_threshold=_env_float("SHOCK_VOLUME_Z_THRESHOLD", 2.5),
     )
 
-    # Tip: If increasing OLLAMA_NUM_CTX to 32768, set RETRIEVAL_DEVICE=cpu in .env
-    # so BGE embeddings/reranker run in your 64GB RAM and leave 100% VRAM for Qwen 3.
     dossier_cfg = DossierConfig(
         ollama_base_url=_env_str("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
         ollama_model=_env_str("OLLAMA_MODEL", "qwen3:14b"),
@@ -271,6 +238,11 @@ def load_config(
 
     predictor_cfg = PredictorConfig(
         model_dir=model_dir,
+        model_backend=_env_str("MODEL_BACKEND", "auto"),
+        default_ssm_filename=_env_str("SSM_MODEL_FILENAME", "global_ssm_5m.pt"),
+        ssm_device=_env_str("SSM_DEVICE", "auto"),
+        ssm_seq_len=_env_int("SSM_SEQ_LEN", 64),
+        ensemble_ssm_weight=_env_float("ENSEMBLE_SSM_WEIGHT", 0.50),
         benchmark_symbols=benchmark_symbols,
         bars_lookback=_env_int("PREDICTOR_BARS_LOOKBACK", 160),
         moderate_confidence_threshold=moderate_conf,
@@ -297,9 +269,9 @@ def load_config(
     dashboard_cfg = DashboardConfig(
         refresh_per_second=_env_float("DASHBOARD_REFRESH_HZ", 1.5),
         storage_sync_seconds=_env_float("DASHBOARD_SYNC_SECONDS", 2.0),
-        history_rows=_env_int("DASHBOARD_HISTORY_ROWS", 7),
-        headline_rows=_env_int("DASHBOARD_HEADLINE_ROWS", 6),
-        log_buffer_size=_env_int("DASHBOARD_LOG_LINES", 5),
+        history_rows=_env_int("DASHBOARD_HISTORY_ROWS", 10),
+        headline_rows=_env_int("DASHBOARD_HEADLINE_ROWS", 10),
+        log_buffer_size=_env_int("DASHBOARD_LOG_LINES", 6),
         use_alt_screen=_env_bool("DASHBOARD_ALT_SCREEN", False),
         intercept_root_logs=_env_bool("DASHBOARD_INTERCEPT_LOGS", True),
     )
@@ -329,31 +301,3 @@ def load_config(
         training=training_cfg,
         dashboard=dashboard_cfg,
     )
-
-
-# ----------------------------------------------------------------------
-# Quick Local Verification (Run directly inside PyCharm)
-# ----------------------------------------------------------------------
-
-if __name__ == "__main__":
-    cfg = load_config()
-    print("=== Loaded Local Stock AI Configuration ===")
-    print(f"Project Root      : {PROJECT_ROOT}")
-    print(f"Targets           : {cfg.target_symbols}")
-    print(f"Benchmarks        : {cfg.benchmark_symbols}")
-    print(f"DuckDB Path       : {cfg.duckdb_path} ({cfg.duckdb_memory_limit}, {cfg.duckdb_threads} threads)")
-    print(f"LanceDB Dir       : {cfg.lancedb_dir} (dim={cfg.embedding_dim})")
-    print(f"Models Dir        : {cfg.model_dir}")
-    print(f"Alpaca Feed       : {cfg.alpaca_feed.value} (key_set={bool(cfg.alpaca_api_key)})")
-    print(f"Massive Key Set   : {bool(cfg.massive_api_key)}")
-    print(f"Finnhub Key Set   : {bool(cfg.text_feeds.finnhub_api_key)}")
-    print(f"Marketaux Key Set : {bool(cfg.text_feeds.marketaux_api_key)}")
-    print(f"Sentiment Model   : {cfg.sentiment.model_name} (device={cfg.sentiment.device})")
-    print(f"Ollama LLM        : {cfg.dossier.ollama_model} @ {cfg.dossier.ollama_base_url} (ctx={cfg.dossier.ollama_num_ctx})")
-    print(f"Confidence Gates  : MOD>={cfg.predictor.moderate_confidence_threshold:.0%}, HIGH>={cfg.predictor.high_confidence_threshold:.0%}")
-
-    missing = cfg.missing_live_keys()
-    if missing:
-        print(f"WARNING: Missing required live keys in .env: {', '.join(missing)}")
-    else:
-        print("OK: Required live market credentials detected.")

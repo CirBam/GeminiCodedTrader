@@ -1,4 +1,4 @@
-"""Shared deterministic feature engineering and 3-class labeling (live + training)."""
+"""Shared deterministic feature engineering, 3-class labeling, and sequence windowing."""
 
 from __future__ import annotations
 
@@ -21,7 +21,6 @@ EPS = 1e-9
 try:
     ET_ZONE: timezone | ZoneInfo = ZoneInfo("America/New_York")
 except ZoneInfoNotFoundError:
-    # Fallback on Windows environments without the `tzdata` package installed.
     logger.warning(
         "tzdata not installed; falling back to fixed UTC-5 for Eastern session features. "
         "Run `pip install tzdata` for DST-accurate session timestamps."
@@ -36,7 +35,11 @@ def _ensure_utc_ts(ts: datetime | pd.Timestamp) -> pd.Timestamp:
     return stamp.tz_convert("UTC")
 
 
-def _safe_div(num: pd.Series | np.ndarray, den: pd.Series | np.ndarray, fill: float = 0.0) -> np.ndarray:
+def _safe_div(
+    num: pd.Series | np.ndarray,
+    den: pd.Series | np.ndarray,
+    fill: float = 0.0,
+) -> np.ndarray:
     num_arr = np.asarray(num, dtype=np.float64)
     den_arr = np.asarray(den, dtype=np.float64)
     out = np.full_like(num_arr, fill, dtype=np.float64)
@@ -109,7 +112,6 @@ def get_feature_columns(config: Optional[FeatureConfig] = None) -> list[str]:
         "is_regular_hours",
     ]
 
-    # Benchmark relative strength & correlation
     for bench in cfg.benchmark_symbols:
         b = bench.lower()
         cols.extend(
@@ -123,7 +125,6 @@ def get_feature_columns(config: Optional[FeatureConfig] = None) -> list[str]:
             ]
         )
 
-    # Time-decayed sentiment velocity (matches engines/sentiment_scorer.py)
     for hl in sorted_hl:
         cols.append(f"sent_decay_{hl}m")
         cols.append(f"sent_mass_{hl}m")
@@ -138,7 +139,6 @@ def get_feature_columns(config: Optional[FeatureConfig] = None) -> list[str]:
         ]
     )
 
-    # Social attention & Loop 1 fundamental regime
     cols.extend(
         [
             "social_log_mentions",
@@ -179,7 +179,6 @@ def _compute_price_and_benchmark_features(
     benchmark_bars: Mapping[str, pd.DataFrame],
     config: FeatureConfig,
 ) -> pd.DataFrame:
-    """Compute all price, candle, volatility, VWAP, volume, time, and benchmark features."""
     df = _prepare_bars_df(target_bars)
     out = pd.DataFrame(index=df.index)
     out["ts"] = df["ts"]
@@ -191,12 +190,10 @@ def _compute_price_and_benchmark_features(
     vol = df["volume"].clip(lower=0.0)
     bar_vwap = df["vwap"]
 
-    # --- Returns ---
     log_close = np.log(close_p.clip(lower=EPS))
     for k in (1, 2, 3, 6, 12, 24):
         out[f"ret_{k}b"] = log_close.diff(k)
 
-    # --- EMAs, RSI(14), Bollinger Z-Score(20) ---
     ema_9 = close_p.ewm(span=9, adjust=False, min_periods=1).mean()
     ema_21 = close_p.ewm(span=21, adjust=False, min_periods=1).mean()
     out["ema_9_21_diff_pct"] = _safe_div(ema_9 - ema_21, close_p)
@@ -209,16 +206,14 @@ def _compute_price_and_benchmark_features(
     avg_loss = loss.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean()
     rs = _safe_div(avg_gain, avg_loss, fill=np.nan)
     rsi = 100.0 - (100.0 / (1.0 + rs))
-    # Handle edge case where avg_loss == 0 and avg_gain > 0 -> RSI = 100; both 0 -> 50.
     rsi = np.where((avg_loss <= EPS) & (avg_gain > EPS), 100.0, rsi)
     rsi = np.where((avg_loss <= EPS) & (avg_gain <= EPS), 50.0, rsi)
-    out["rsi_14"] = (rsi - 50.0) / 50.0  # Centered in [-1.0, +1.0]
+    out["rsi_14"] = (rsi - 50.0) / 50.0
 
     sma_20 = close_p.rolling(20, min_periods=5).mean()
     std_20 = close_p.rolling(20, min_periods=5).std(ddof=0)
     out["bb_z_20"] = np.clip(_safe_div(close_p - sma_20, std_20), -5.0, 5.0)
 
-    # --- Candle Microstructure ---
     bar_range = (high_p - low_p).clip(lower=0.0)
     upper_body = np.maximum(open_p, close_p)
     lower_body = np.minimum(open_p, close_p)
@@ -229,7 +224,6 @@ def _compute_price_and_benchmark_features(
     out["bar_clv"] = _safe_div((close_p - low_p) - (high_p - close_p), bar_range)
     out["bar_range_pct"] = _safe_div(bar_range, close_p)
 
-    # --- Volatility (Wilder ATR 14 + short/long volatility regime) ---
     prev_close = close_p.shift(1)
     tr = pd.concat(
         [
@@ -246,7 +240,6 @@ def _compute_price_and_benchmark_features(
     vol_24 = out["ret_1b"].rolling(24, min_periods=6).std(ddof=0)
     out["vol_ratio_6_24"] = np.clip(_safe_div(vol_6, vol_24, fill=1.0), 0.0, 5.0)
 
-    # --- Bar VWAP & Daily-Reset Session VWAP ---
     out["bar_vwap_dist_pct"] = _safe_div(close_p - bar_vwap, bar_vwap)
 
     et_ts = df["ts"].dt.tz_convert(ET_ZONE)
@@ -261,7 +254,6 @@ def _compute_price_and_benchmark_features(
     out["session_vwap_dist_pct"] = _safe_div(close_p - session_vwap, session_vwap)
     out["session_vwap_slope_3b"] = np.log(session_vwap.clip(lower=EPS)).diff(3).fillna(0.0)
 
-    # --- Scale-Invariant Volume Dynamics (IEX <-> SIP consistent) ---
     vol_ma_12 = vol.rolling(12, min_periods=3).mean()
     vol_ma_36 = vol.rolling(36, min_periods=6).mean()
     out["rel_vol_12"] = np.clip(_safe_div(vol, vol_ma_12, fill=1.0), 0.0, 10.0)
@@ -273,9 +265,7 @@ def _compute_price_and_benchmark_features(
     out["log_vol_z_24"] = np.clip(_safe_div(log_vol - lv_mean_24, lv_std_24), -5.0, 5.0)
     out["signed_rel_vol_12"] = np.sign(close_p - open_p) * np.log1p(out["rel_vol_12"])
 
-    # --- Session & Time-of-Day Cyclical Features (US/Eastern) ---
     minutes_of_day = (et_ts.dt.hour * 60 + et_ts.dt.minute).astype(np.float64)
-    # Regular US market session: 09:30 (570) to 16:00 (960) = 390 minutes.
     mins_since_open = minutes_of_day - 570.0
     angle = 2.0 * math.pi * (minutes_of_day / 1440.0)
     out["tod_sin"] = np.sin(angle)
@@ -285,7 +275,6 @@ def _compute_price_and_benchmark_features(
     out["is_last_30m"] = ((mins_since_open >= 360.0) & (mins_since_open < 390.0)).astype(np.float64)
     out["is_regular_hours"] = ((mins_since_open >= 0.0) & (mins_since_open < 390.0)).astype(np.float64)
 
-    # --- Benchmark Alignment (Causal Backward merge_asof) ---
     bench_lookup = {k.upper(): v for k, v in benchmark_bars.items()}
     for bench in config.benchmark_symbols:
         b_upper = bench.upper()
@@ -335,32 +324,23 @@ def _compute_price_and_benchmark_features(
 
 
 # ----------------------------------------------------------------------
-# 2. Social Attention & Loop 1 Dossier Helpers (Live + Batch Parity)
+# 2. Social Attention, Sentiment & Dossier Alignment Helpers
 # ----------------------------------------------------------------------
 
 
 def _prepare_social_series(social_df: Optional[pd.DataFrame]) -> pd.DataFrame:
-    """Aggregate social snapshots by timestamp across sources (preferring latest per source)."""
     if social_df is None or social_df.empty:
         return pd.DataFrame(columns=["ts", "mentions", "rank"])
 
     df = social_df.copy()
     df["ts"] = pd.to_datetime(df["ts"], utc=True)
     df["mentions"] = pd.to_numeric(df["mentions"], errors="coerce").fillna(0.0)
-    if "rank" in df.columns:
-        df["rank"] = pd.to_numeric(df["rank"], errors="coerce")
-    else:
-        df["rank"] = np.nan
+    df["rank"] = pd.to_numeric(df["rank"], errors="coerce") if "rank" in df.columns else np.nan
 
-    # Sum mentions across distinct sources per timestamp bucket; keep best (lowest) rank.
     df["ts_bucket"] = df["ts"].dt.floor("5min")
     grouped = (
         df.groupby("ts_bucket", as_index=False)
-        .agg(
-            ts=("ts", "max"),
-            mentions=("mentions", "sum"),
-            rank=("rank", "min"),
-        )
+        .agg(ts=("ts", "max"), mentions=("mentions", "sum"), rank=("rank", "min"))
         .sort_values("ts")
         .reset_index(drop=True)
     )
@@ -372,7 +352,6 @@ def _compute_social_features_at_timestamps(
     social_df: Optional[pd.DataFrame],
     config: FeatureConfig,
 ) -> pd.DataFrame:
-    """Compute causal social attention velocity features for each bar's `as_of` cutoff."""
     n = len(bar_as_of)
     empty = pd.DataFrame(
         {
@@ -386,7 +365,6 @@ def _compute_social_features_at_timestamps(
     if grouped.empty or n == 0:
         return empty
 
-    # Compute rolling causal stats on the social timeline before aligning to bars.
     g = grouped.set_index("ts").sort_index()
     log_m = np.log1p(g["mentions"].clip(lower=0.0))
     roll_mean_24h = log_m.rolling("24h", min_periods=3).mean()
@@ -398,19 +376,11 @@ def _compute_social_features_at_timestamps(
         -5.0,
         5.0,
     )
-    # Inverse rank in (0, 1]: rank #1 -> 1.0, rank #100 -> 0.01, unranked -> 0.0.
-    g["social_inv_rank"] = np.where(
-        g["rank"].notna() & (g["rank"] > 0),
-        1.0 / g["rank"],
-        0.0,
-    )
+    g["social_inv_rank"] = np.where(g["rank"].notna() & (g["rank"] > 0), 1.0 / g["rank"], 0.0)
     g_reset = g.reset_index()
 
-    # Align current snapshot and 1-hour-ago snapshot causally via merge_asof.
     left_now = pd.DataFrame({"as_of": pd.to_datetime(bar_as_of, utc=True)}).reset_index(drop=True)
-    left_1h = pd.DataFrame(
-        {"as_of_1h": left_now["as_of"] - pd.Timedelta(hours=1)}
-    )
+    left_1h = pd.DataFrame({"as_of_1h": left_now["as_of"] - pd.Timedelta(hours=1)})
 
     aligned_now = pd.merge_asof(
         left_now,
@@ -453,7 +423,6 @@ def _compute_batch_sentiment_features(
     sentiment_df: Optional[pd.DataFrame],
     config: FeatureConfig,
 ) -> pd.DataFrame:
-    """Two-pointer exact causal sentiment decay matching `engines/sentiment_scorer.py`."""
     sorted_hl = tuple(sorted(int(h) for h in config.half_lives_minutes))
     n = len(bar_as_of)
 
@@ -488,13 +457,10 @@ def _compute_batch_sentiment_features(
     vol_win_min = float(config.sentiment_volume_window_minutes)
     ln2 = math.log(2.0)
 
-    # Pre-index hourly counts for causal baseline estimation (matches SentimentScorer).
     ev_hour_ns = ev["published_at"].dt.floor("h").astype("int64").to_numpy(dtype=np.int64)
 
     n_ev = len(ev_ns)
-    left = 0
-    right = 0
-    base_left = 0
+    left = right = base_left = 0
 
     for i in range(n):
         t_ns = bar_ns[i]
@@ -538,12 +504,11 @@ def _compute_batch_sentiment_features(
         recent_count = float(np.sum(ages_min <= vol_win_min))
         cols["news_count_window"][i] = recent_count
 
-        # Causal hourly volume baseline matching SentimentScorer._estimate_hourly_news_baseline
-        if right > base_left:
-            span_hours = (ev_ns[right - 1] - ev_ns[base_left]) / 3_600_000_000_000.0
-        else:
-            span_hours = 0.0
-
+        span_hours = (
+            (ev_ns[right - 1] - ev_ns[base_left]) / 3_600_000_000_000.0
+            if right > base_left
+            else 0.0
+        )
         if span_hours >= 24.0:
             _, counts_nz = np.unique(ev_hour_ns[base_left:right], return_counts=True)
             total_hours = max(int(math.ceil(span_hours)), len(counts_nz))
@@ -568,7 +533,6 @@ def _compute_batch_dossier_features(
     dossiers_df: Optional[pd.DataFrame],
     config: FeatureConfig,
 ) -> pd.DataFrame:
-    """Align historical Loop 1 dossier snapshots causally to each bar's `as_of`."""
     n = len(bar_as_of)
     if dossiers_df is None or dossiers_df.empty or n == 0:
         return pd.DataFrame(
@@ -606,7 +570,7 @@ def _compute_batch_dossier_features(
 
 
 # ----------------------------------------------------------------------
-# 3. Public Live Inference Builder (Matches `engines/predictor.py`)
+# 3. Public Live Inference Builders (Tabular + Sequence Window)
 # ----------------------------------------------------------------------
 
 
@@ -619,10 +583,7 @@ def build_live_feature_row(
     as_of: datetime,
     config: Optional[FeatureConfig] = None,
 ) -> dict[str, float]:
-    """Build a single causal feature dictionary for live 5-minute bar-close inference.
-
-    Signature matches `engines.predictor.FeatureBuilderFn` directly.
-    """
+    """Build a single causal feature dictionary for LightGBM live inference."""
     cfg = config or FeatureConfig()
     cutoff = _ensure_utc_ts(as_of)
 
@@ -637,11 +598,9 @@ def build_live_feature_row(
     last_row = price_frame.iloc[-1].drop(labels=["ts"]).to_dict()
     features: dict[str, float] = {k: float(v) if pd.notna(v) else np.nan for k, v in last_row.items()}
 
-    # Inject pre-computed decayed sentiment features from SentimentScorer.
     for key, val in sentiment_feats.items():
         features[str(key)] = float(val) if val is not None and pd.notna(val) else 0.0
 
-    # Social attention features at `as_of`.
     social_row = _compute_social_features_at_timestamps(
         bar_as_of=pd.Series([cutoff]),
         social_df=social_df,
@@ -650,7 +609,6 @@ def build_live_feature_row(
     for key, val in social_row.items():
         features[str(key)] = float(val)
 
-    # Loop 1 dossier regime & staleness.
     if dossier is not None and dossier.get("generated_at") is not None:
         gen_ts = _ensure_utc_ts(dossier["generated_at"])
         age_h = max(0.0, (cutoff - gen_ts).total_seconds() / 3600.0)
@@ -660,7 +618,6 @@ def build_live_feature_row(
         features["macro_bias"] = 0.0
         features["dossier_age_hours"] = float(cfg.max_dossier_age_hours)
 
-    # Ensure every canonical column exists in deterministic order.
     ordered: dict[str, float] = {}
     for col in get_feature_columns(cfg):
         val = features.get(col, 0.0)
@@ -668,8 +625,53 @@ def build_live_feature_row(
     return ordered
 
 
+def build_live_feature_window(
+    target_bars: pd.DataFrame,
+    benchmark_bars: Mapping[str, pd.DataFrame],
+    sentiment_df: Optional[pd.DataFrame],
+    social_df: Optional[pd.DataFrame],
+    dossiers_df: Optional[pd.DataFrame],
+    seq_len: int = 64,
+    config: Optional[FeatureConfig] = None,
+) -> pd.DataFrame:
+    """Build a causal `(seq_len, n_features)` DataFrame for Transformer-SSM live inference.
+
+    Each row in the window receives its own causal technicals, benchmark returns,
+    decayed sentiment velocity, social metrics, and dossier regime as of `bar_ts + 5m`.
+    Left-pads with the earliest available row if fewer than `seq_len` bars exist.
+    """
+    cfg = config or FeatureConfig()
+    if target_bars is None or target_bars.empty:
+        raise ValueError("Cannot build live feature window from empty `target_bars`.")
+
+    clean_bars = _prepare_bars_df(target_bars)
+    price_frame = _compute_price_and_benchmark_features(
+        target_bars=clean_bars,
+        benchmark_bars=benchmark_bars,
+        config=cfg,
+    )
+
+    bar_as_of = price_frame["ts"] + pd.Timedelta(minutes=cfg.bar_duration_minutes)
+    sent_frame = _compute_batch_sentiment_features(bar_as_of, sentiment_df, cfg)
+    social_frame = _compute_social_features_at_timestamps(bar_as_of, social_df, cfg)
+    dossier_frame = _compute_batch_dossier_features(bar_as_of, dossiers_df, cfg)
+
+    feature_cols = get_feature_columns(cfg)
+    combined = pd.concat([price_frame, sent_frame, social_frame, dossier_frame], axis=1)
+    mat = combined[feature_cols].replace([np.inf, -np.inf], np.nan)
+
+    # Keep the trailing `seq_len` steps; left-pad if history is shorter than `seq_len`.
+    tail = mat.tail(seq_len).reset_index(drop=True)
+    if len(tail) < seq_len:
+        pad_count = seq_len - len(tail)
+        pad_df = pd.concat([tail.iloc[[0]]] * pad_count, ignore_index=True)
+        tail = pd.concat([pad_df, tail], ignore_index=True)
+
+    return tail.astype(np.float64)
+
+
 # ----------------------------------------------------------------------
-# 4. Public Batch Training Dataset & 3-Class Label Builder
+# 4. Batch Training Dataset, 3-Class Targets & Sequence Tensor Builder
 # ----------------------------------------------------------------------
 
 
@@ -678,11 +680,6 @@ def compute_3class_targets(
     atr_14_pct: pd.Series,
     config: Optional[FeatureConfig] = None,
 ) -> pd.DataFrame:
-    """Generate volatility-adjusted 3-class labels (`-1`=DOWN, `0`=FLAT, `1`=UP).
-
-    Masks out overnight or halted gaps (> `max_label_gap_minutes`) as NaN so
-    the 5-minute model never trains on multi-hour or overnight jumps.
-    """
     cfg = config or FeatureConfig()
     close_p = bars_df["close"].astype(np.float64)
     ts = pd.to_datetime(bars_df["ts"], utc=True)
@@ -732,7 +729,6 @@ def build_training_dataset(
     config: Optional[FeatureConfig] = None,
     drop_unlabeled: bool = True,
 ) -> pd.DataFrame:
-    """Build the complete leak-free feature + 3-class label DataFrame for walk-forward training."""
     cfg = config or FeatureConfig()
     if target_bars is None or target_bars.empty:
         raise ValueError("Cannot build training dataset from empty `target_bars`.")
@@ -746,39 +742,16 @@ def build_training_dataset(
 
     bar_as_of = price_frame["ts"] + pd.Timedelta(minutes=cfg.bar_duration_minutes)
 
-    sent_frame = _compute_batch_sentiment_features(
-        bar_as_of=bar_as_of,
-        sentiment_df=sentiment_df,
-        config=cfg,
-    )
-    social_frame = _compute_social_features_at_timestamps(
-        bar_as_of=bar_as_of,
-        social_df=social_df,
-        config=cfg,
-    )
-    dossier_frame = _compute_batch_dossier_features(
-        bar_as_of=bar_as_of,
-        dossiers_df=dossiers_df,
-        config=cfg,
-    )
-    label_frame = compute_3class_targets(
-        bars_df=clean_bars,
-        atr_14_pct=price_frame["atr_14_pct"],
-        config=cfg,
-    )
+    sent_frame = _compute_batch_sentiment_features(bar_as_of, sentiment_df, cfg)
+    social_frame = _compute_social_features_at_timestamps(bar_as_of, social_df, cfg)
+    dossier_frame = _compute_batch_dossier_features(bar_as_of, dossiers_df, cfg)
+    label_frame = compute_3class_targets(clean_bars, price_frame["atr_14_pct"], cfg)
 
     combined = pd.concat(
-        [
-            price_frame,
-            sent_frame,
-            social_frame,
-            dossier_frame,
-            label_frame,
-        ],
+        [price_frame, sent_frame, social_frame, dossier_frame, label_frame],
         axis=1,
     )
 
-    # Drop initial indicator warm-up rows.
     if cfg.min_warmup_bars > 0 and len(combined) > cfg.min_warmup_bars:
         combined = combined.iloc[cfg.min_warmup_bars :].copy()
 
@@ -791,117 +764,56 @@ def build_training_dataset(
     return combined[meta_cols + feature_cols].reset_index(drop=True)
 
 
-# ----------------------------------------------------------------------
-# Quick Local Parity & Smoke Test (Run directly inside PyCharm)
-# ----------------------------------------------------------------------
+def build_sequence_windows(
+    dataset: pd.DataFrame,
+    feature_columns: Sequence[str],
+    seq_len: int = 64,
+    feature_means: Optional[np.ndarray] = None,
+    feature_stds: Optional[np.ndarray] = None,
+    clip_value: float = 8.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Convert a single-symbol chronological training DataFrame into sequence windows.
 
-if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
-    rng = np.random.default_rng(7)
-    cfg = FeatureConfig()
-
-    # Build 120 synthetic 5m bars (~10 hours of continuous bars) for target, SPY, QQQ.
-    n_bars = 120
-    start_dt = datetime(2026, 12, 14, 14, 30, tzinfo=timezone.utc)
-    ts_list = [start_dt + timedelta(minutes=5 * i) for i in range(n_bars)]
-
-    def _make_bars(sym: str, base_px: float, drift: float = 0.0) -> pd.DataFrame:
-        rets = rng.normal(drift, 0.0025, size=n_bars)
-        closes = base_px * np.exp(np.cumsum(rets))
-        opens = np.concatenate([[base_px], closes[:-1]])
-        highs = np.maximum(opens, closes) * (1.0 + rng.uniform(0.0002, 0.002, size=n_bars))
-        lows = np.minimum(opens, closes) * (1.0 - rng.uniform(0.0002, 0.002, size=n_bars))
-        vols = rng.integers(50_000, 450_000, size=n_bars).astype(float)
-        vwaps = (highs + lows + closes) / 3.0
-        return pd.DataFrame(
-            {
-                "symbol": sym,
-                "ts": ts_list,
-                "open": opens,
-                "high": highs,
-                "low": lows,
-                "close": closes,
-                "volume": vols,
-                "vwap": vwaps,
-            }
+    Returns `(X_seq, y, fwd_ret, ts_ns)`:
+    - `X_seq`: shape `(N, seq_len, n_features)`, float32, NaN-free & standardized if stats provided.
+    - `y`: shape `(N,)`, int64 in `{-1, 0, 1}`.
+    - `fwd_ret`: shape `(N,)`, float64 forward 5m return.
+    - `ts_ns`: shape `(N,)`, int64 UTC nanosecond timestamp of the final bar in each window.
+    """
+    if len(dataset) < seq_len:
+        empty_x = np.empty((0, seq_len, len(feature_columns)), dtype=np.float32)
+        return (
+            empty_x,
+            np.empty((0,), dtype=np.int64),
+            np.empty((0,), dtype=np.float64),
+            np.empty((0,), dtype=np.int64),
         )
 
-    nvda_bars = _make_bars("NVDA", 140.0)
-    spy_bars = _make_bars("SPY", 600.0)
-    qqq_bars = _make_bars("QQQ", 515.0)
+    raw = dataset[list(feature_columns)].to_numpy(dtype=np.float64)
+    raw = np.where(np.isfinite(raw), raw, np.nan)
 
-    news_df = pd.DataFrame(
-        [
-            {
-                "published_at": ts_list[40] + timedelta(minutes=2),
-                "polarity": 0.78,
-            },
-            {
-                "published_at": ts_list[95] + timedelta(minutes=1),
-                "polarity": -0.62,
-            },
-            {
-                "published_at": ts_list[115] + timedelta(minutes=3),
-                "polarity": 0.85,
-            },
-        ]
-    )
-    social_df = pd.DataFrame(
-        [
-            {"ts": ts_list[30], "source": "apewisdom_reddit", "mentions": 45, "rank": 12},
-            {"ts": ts_list[70], "source": "apewisdom_reddit", "mentions": 62, "rank": 8},
-            {"ts": ts_list[110], "source": "apewisdom_reddit", "mentions": 130, "rank": 3},
-        ]
-    )
-    dossiers_df = pd.DataFrame(
-        [
-            {"generated_at": ts_list[20], "macro_bias": 0.25},
-            {"generated_at": ts_list[100], "macro_bias": 0.55},
-        ]
-    )
+    if feature_means is not None and feature_stds is not None:
+        means = np.asarray(feature_means, dtype=np.float64)
+        stds = np.maximum(np.asarray(feature_stds, dtype=np.float64), 1e-6)
+        # Impute NaNs with training mean (which becomes 0.0 after z-scoring).
+        nan_mask = np.isnan(raw)
+        if nan_mask.any():
+            raw = np.where(nan_mask, means[None, :], raw)
+        raw = np.clip((raw - means[None, :]) / stds[None, :], -clip_value, clip_value)
+    else:
+        raw = np.nan_to_num(raw, nan=0.0, posinf=clip_value, neginf=-clip_value)
 
-    # 1. Batch training dataset
-    train_df = build_training_dataset(
-        target_bars=nvda_bars,
-        benchmark_bars={"SPY": spy_bars, "QQQ": qqq_bars},
-        sentiment_df=news_df,
-        social_df=social_df,
-        dossiers_df=dossiers_df,
-        config=cfg,
-        drop_unlabeled=False,
+    raw_f32 = raw.astype(np.float32)
+    # Zero-copy sliding view -> materialize contiguous (N, seq_len, F) float32 array.
+    windows = np.lib.stride_tricks.sliding_window_view(
+        raw_f32, window_shape=seq_len, axis=0
     )
+    # sliding_window_view puts window axis last -> transpose to (N, seq_len, F).
+    X_seq = np.ascontiguousarray(np.swapaxes(windows, 1, 2))
 
-    # 2. Live single-row calculation on the final bar
-    last_bar_ts = ts_list[-1]
-    as_of_last = last_bar_ts + timedelta(minutes=5)
-    live_sent = compute_decayed_sentiment_features(
-        events_df=news_df,
-        as_of=as_of_last,
-        half_lives_minutes=cfg.half_lives_minutes,
-        volume_window_minutes=cfg.sentiment_volume_window_minutes,
-    )
-    live_row = build_live_feature_row(
-        target_bars=nvda_bars,
-        benchmark_bars={"SPY": spy_bars, "QQQ": qqq_bars},
-        sentiment_feats=live_sent,
-        social_df=social_df,
-        dossier={"generated_at": ts_list[100], "macro_bias": 0.55},
-        as_of=as_of_last,
-        config=cfg,
-    )
-
-    # 3. Verify strict training-serving parity across every feature column
-    feat_cols = get_feature_columns(cfg)
-    batch_last = train_df.iloc[-1]
-    mismatches = []
-    for col in feat_cols:
-        b_val = float(batch_last[col])
-        l_val = float(live_row[col])
-        if not np.isclose(b_val, l_val, rtol=1e-6, atol=1e-8, equal_nan=True):
-            mismatches.append((col, b_val, l_val))
-
-    print(f"Total canonical features: {len(feat_cols)}")
-    print("Target distribution:\n", train_df["target"].value_counts(dropna=False))
-    if mismatches:
-        raise AssertionError(f"Training-serving skew detected: {mismatches}")
-    print("PASS: 100% exact numerical parity between batch training and live inference.")
+    y = dataset["target"].to_numpy(dtype=np.int64)[seq_len - 1 :]
+    fwd_ret = dataset["fwd_ret_5m"].to_numpy(dtype=np.float64)[seq_len - 1 :]
+    ts_ns = pd.to_datetime(dataset["ts"], utc=True).astype("int64").to_numpy(dtype=np.int64)[
+        seq_len - 1 :
+    ]
+    return X_seq, y, fwd_ret, ts_ns

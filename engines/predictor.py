@@ -1,4 +1,4 @@
-"""Fast 5-minute calibrated LightGBM predictor with TreeSHAP attribution."""
+"""Fast 5-minute predictor supporting LightGBM, PyTorch Transformer-SSM, or Ensemble."""
 
 from __future__ import annotations
 
@@ -15,21 +15,23 @@ from typing import Any, Awaitable, Callable, Optional, Sequence
 import joblib
 import numpy as np
 import pandas as pd
+import torch
 
 from data.storage import StorageManager
 from engines.sentiment_scorer import SentimentScorer, compute_decayed_sentiment_features
+from pipeline.feature_builder import FeatureConfig, build_live_feature_window
 
 logger = logging.getLogger(__name__)
 
 PredictionCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 FeatureBuilderFn = Callable[
     [
-        pd.DataFrame,                  # target 5m bars (chronological)
-        dict[str, pd.DataFrame],       # benchmark 5m bars keyed by symbol (e.g. SPY, QQQ)
-        dict[str, float],              # decayed sentiment velocity features
-        pd.DataFrame,                  # recent social metrics
-        Optional[dict[str, Any]],      # latest Loop 1 dossier snapshot
-        datetime,                      # as_of cutoff (bar close timestamp)
+        pd.DataFrame,
+        dict[str, pd.DataFrame],
+        dict[str, float],
+        pd.DataFrame,
+        Optional[dict[str, Any]],
+        datetime,
     ],
     dict[str, float],
 ]
@@ -50,39 +52,60 @@ def _ensure_utc(ts: datetime | pd.Timestamp) -> datetime:
 
 @dataclass(slots=True)
 class PredictorConfig:
-    """Artifact paths, lookback sizes, and calibrated confidence thresholds."""
+    """Artifact paths, backend routing, lookbacks, and calibrated confidence gates."""
 
     model_dir: Path = Path("models")
+    model_backend: str = "auto"                # "auto" | "lgbm" | "ssm" | "ensemble"
     default_model_filename: str = "global_lgbm_5m.joblib"
+    default_ssm_filename: str = "global_ssm_5m.pt"
+    ssm_device: str = "auto"                   # "auto" | "cuda" | "cpu"
+    ssm_seq_len: int = 64
+    ensemble_ssm_weight: float = 0.50          # Weight on SSM when ensembling with LGBM
+
     benchmark_symbols: tuple[str, ...] = ("SPY", "QQQ")
-    bars_lookback: int = 160              # Enough 5m bars for ATR, RSI, rolling z-scores
+    bars_lookback: int = 160
     social_lookback_hours: int = 24
     bar_duration_minutes: int = 5
 
-    # Calibrated probability gating thresholds
     moderate_confidence_threshold: float = 0.52
     high_confidence_threshold: float = 0.60
-    min_directional_margin: float = 0.04  # Min |P_up - P_down| to emit directional call
+    min_directional_margin: float = 0.04
 
     auto_reload_models: bool = True
     top_drivers_count: int = 2
 
 
 @dataclass(slots=True)
-class _LoadedBundle:
+class _LoadedLGBMBundle:
     path: Path
     mtime: float
     model: Any
     feature_columns: list[str]
-    class_index_map: dict[str, int]       # {"DOWN": idx, "FLAT": idx, "UP": idx}
+    class_index_map: dict[str, int]
     model_version: str
     trained_at: str
     feature_medians: dict[str, float] = field(default_factory=dict)
     feature_importances: dict[str, float] = field(default_factory=dict)
 
 
+@dataclass(slots=True)
+class _LoadedSSMBundle:
+    path: Path
+    mtime: float
+    model: torch.nn.Module
+    device: torch.device
+    feature_columns: list[str]
+    feature_means: np.ndarray
+    feature_stds: np.ndarray
+    seq_len: int
+    temperature: float
+    class_index_map: dict[str, int]
+    model_version: str
+    trained_at: str
+
+
 class FiveMinutePredictor:
-    """Runs sub-250ms calibrated 5m predictions on every closed target bar."""
+    """Runs sub-250ms calibrated 5m predictions via LightGBM, Transformer-SSM, or Ensemble."""
 
     def __init__(
         self,
@@ -91,6 +114,7 @@ class FiveMinutePredictor:
         config: Optional[PredictorConfig] = None,
         sentiment_scorer: Optional[SentimentScorer] = None,
         feature_builder_fn: Optional[FeatureBuilderFn] = None,
+        feature_config: Optional[FeatureConfig] = None,
         on_prediction: Optional[PredictionCallback] = None,
     ) -> None:
         self.storage = storage
@@ -98,208 +122,345 @@ class FiveMinutePredictor:
         self.config = config or PredictorConfig()
         self.sentiment_scorer = sentiment_scorer
         self._feature_builder_fn = feature_builder_fn
+        self.feature_config = feature_config or FeatureConfig(
+            benchmark_symbols=self.config.benchmark_symbols
+        )
         self.on_prediction = on_prediction
 
         self._lock = threading.RLock()
-        self._bundles: dict[str, _LoadedBundle] = {}
+        self._lgbm_bundles: dict[str, _LoadedLGBMBundle] = {}
+        self._ssm_bundles: dict[str, _LoadedSSMBundle] = {}
+        self._ssm_device = self._resolve_torch_device(self.config.ssm_device)
 
         self.config.model_dir = Path(self.config.model_dir)
         self.preload_models()
 
+    @staticmethod
+    def _resolve_torch_device(requested: str) -> torch.device:
+        req = requested.lower()
+        if req == "auto":
+            return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if req == "cuda" and not torch.cuda.is_available():
+            logger.warning("CUDA requested for SSM predictor but unavailable; using CPU.")
+            return torch.device("cpu")
+        return torch.device(req)
+
     # ------------------------------------------------------------------
-    # 1. Model Artifact Loading & Hot-Reloading
+    # 1. Artifact Discovery & Hot-Reloading (LightGBM + PyTorch SSM)
     # ------------------------------------------------------------------
 
-    def _resolve_model_path(self, symbol: str) -> Optional[Path]:
-        """Prefer symbol-specific artifact; fall back to global artifact if present."""
+    def _resolve_lgbm_path(self, symbol: str) -> Optional[Path]:
         sym = symbol.upper()
-        candidates = [
+        for path in (
             self.config.model_dir / f"{sym.lower()}_lgbm_5m.joblib",
             self.config.model_dir / f"{sym}_lgbm_5m.joblib",
             self.config.model_dir / self.config.default_model_filename,
-        ]
-        for path in candidates:
+        ):
+            if path.is_file():
+                return path
+        return None
+
+    def _resolve_ssm_path(self, symbol: str) -> Optional[Path]:
+        sym = symbol.upper()
+        for path in (
+            self.config.model_dir / f"{sym.lower()}_ssm_5m.pt",
+            self.config.model_dir / f"{sym}_ssm_5m.pt",
+            self.config.model_dir / self.config.default_ssm_filename,
+        ):
             if path.is_file():
                 return path
         return None
 
     @staticmethod
     def _build_class_index_map(
-        model: Any,
+        classes: Sequence[Any],
         explicit_mapping: Optional[dict[Any, str]] = None,
     ) -> dict[str, int]:
-        """Map classifier `classes_` to canonical DOWN/FLAT/UP probability indices."""
-        classes = list(getattr(model, "classes_", []))
         if len(classes) != 3:
-            raise ValueError(
-                f"Expected a 3-class classifier (DOWN/FLAT/UP), got classes_={classes}"
-            )
+            raise ValueError(f"Expected 3-class classifier, got classes={classes}")
 
         resolved: dict[str, int] = {}
         for idx, raw_cls in enumerate(classes):
             label: Optional[str] = None
             if explicit_mapping and raw_cls in explicit_mapping:
                 label = str(explicit_mapping[raw_cls]).upper()
-            elif isinstance(raw_cls, str):
-                upper = raw_cls.strip().upper()
-                if upper in CANONICAL_CLASSES:
-                    label = upper
+            elif isinstance(raw_cls, str) and raw_cls.strip().upper() in CANONICAL_CLASSES:
+                label = raw_cls.strip().upper()
             elif isinstance(raw_cls, (int, np.integer)):
                 int_val = int(raw_cls)
-                # Supports both {-1, 0, 1} and {0, 1, 2} encodings.
-                if set(int(c) for c in classes) == {-1, 0, 1}:
+                cls_set = {int(c) for c in classes}
+                if cls_set == {-1, 0, 1}:
                     label = {-1: "DOWN", 0: "FLAT", 1: "UP"}[int_val]
-                elif set(int(c) for c in classes) == {0, 1, 2}:
+                elif cls_set == {0, 1, 2}:
                     label = {0: "DOWN", 1: "FLAT", 2: "UP"}[int_val]
 
             if label in CANONICAL_CLASSES:
                 resolved[label] = idx
 
         if set(resolved.keys()) != set(CANONICAL_CLASSES):
-            raise ValueError(
-                f"Could not map classes_={classes} (mapping={explicit_mapping}) to DOWN/FLAT/UP"
-            )
+            raise ValueError(f"Could not map classes={classes} to DOWN/FLAT/UP")
         return resolved
 
-    def load_model(self, symbol: str, force: bool = False) -> Optional[_LoadedBundle]:
-        """Load or hot-reload the serialized calibrated LightGBM bundle for `symbol`."""
+    def load_lgbm_model(self, symbol: str, force: bool = False) -> Optional[_LoadedLGBMBundle]:
         sym = symbol.upper()
-        path = self._resolve_model_path(sym)
+        path = self._resolve_lgbm_path(sym)
         if path is None:
             return None
 
         mtime = path.stat().st_mtime
         with self._lock:
-            existing = self._bundles.get(sym)
-            if (
-                not force
-                and existing is not None
-                and existing.path == path
-                and existing.mtime == mtime
-            ):
+            existing = self._lgbm_bundles.get(sym)
+            if not force and existing is not None and existing.path == path and existing.mtime == mtime:
                 return existing
 
             raw = joblib.load(path)
             if not isinstance(raw, dict) or "model" not in raw or "feature_columns" not in raw:
-                raise ValueError(
-                    f"Invalid model artifact at {path}. Expected dict with 'model' and 'feature_columns'."
-                )
+                raise ValueError(f"Invalid LightGBM artifact at {path}")
 
             model = raw["model"]
-            feature_cols = [str(c) for c in raw["feature_columns"]]
-            class_map = self._build_class_index_map(model, raw.get("class_mapping"))
-
-            bundle = _LoadedBundle(
+            class_map = self._build_class_index_map(
+                list(getattr(model, "classes_", [])),
+                raw.get("class_mapping"),
+            )
+            bundle = _LoadedLGBMBundle(
                 path=path,
                 mtime=mtime,
                 model=model,
-                feature_columns=feature_cols,
+                feature_columns=[str(c) for c in raw["feature_columns"]],
                 class_index_map=class_map,
                 model_version=str(raw.get("model_version", path.stem)),
                 trained_at=str(raw.get("trained_at", "unknown")),
-                feature_medians={
-                    str(k): float(v) for k, v in (raw.get("feature_medians") or {}).items()
-                },
-                feature_importances={
-                    str(k): float(v)
-                    for k, v in (raw.get("feature_importances") or {}).items()
-                },
+                feature_medians={str(k): float(v) for k, v in (raw.get("feature_medians") or {}).items()},
+                feature_importances={str(k): float(v) for k, v in (raw.get("feature_importances") or {}).items()},
             )
-            self._bundles[sym] = bundle
+            self._lgbm_bundles[sym] = bundle
+            logger.info("Loaded LightGBM artifact for %s from %s", sym, path.name)
+            return bundle
+
+    def load_ssm_model(self, symbol: str, force: bool = False) -> Optional[_LoadedSSMBundle]:
+        sym = symbol.upper()
+        path = self._resolve_ssm_path(sym)
+        if path is None:
+            return None
+
+        mtime = path.stat().st_mtime
+        with self._lock:
+            existing = self._ssm_bundles.get(sym)
+            if not force and existing is not None and existing.path == path and existing.mtime == mtime:
+                return existing
+
+            try:
+                from models.hybrid_ssm import HybridSSMClassifier, HybridSSMConfig
+            except ImportError as exc:
+                logger.warning(
+                    "Found SSM checkpoint %s but `models/hybrid_ssm.py` is not available: %s",
+                    path.name,
+                    exc,
+                )
+                return None
+
+            ckpt = torch.load(path, map_location=self._ssm_device, weights_only=False)
+            model_cfg_dict = ckpt["model_config"]
+            model = HybridSSMClassifier(HybridSSMConfig(**model_cfg_dict))
+            model.load_state_dict(ckpt["model_state_dict"])
+            model.to(self._ssm_device)
+            model.eval()
+
+            feat_cols = [str(c) for c in ckpt["feature_columns"]]
+            means = np.asarray(ckpt["feature_means"], dtype=np.float64)
+            stds = np.maximum(np.asarray(ckpt["feature_stds"], dtype=np.float64), 1e-6)
+            class_map = self._build_class_index_map(
+                [0, 1, 2],
+                ckpt.get("class_mapping", {0: "DOWN", 1: "FLAT", 2: "UP"}),
+            )
+
+            bundle = _LoadedSSMBundle(
+                path=path,
+                mtime=mtime,
+                model=model,
+                device=self._ssm_device,
+                feature_columns=feat_cols,
+                feature_means=means,
+                feature_stds=stds,
+                seq_len=int(ckpt.get("seq_len", self.config.ssm_seq_len)),
+                temperature=max(0.05, float(ckpt.get("temperature", 1.0))),
+                class_index_map=class_map,
+                model_version=str(ckpt.get("model_version", path.stem)),
+                trained_at=str(ckpt.get("trained_at", "unknown")),
+            )
+            self._ssm_bundles[sym] = bundle
             logger.info(
-                "Loaded predictor artifact for %s from %s (version=%s, features=%d)",
+                "Loaded Transformer-SSM artifact for %s from %s on %s (seq_len=%d, T=%.3f)",
                 sym,
                 path.name,
-                bundle.model_version,
-                len(bundle.feature_columns),
+                self._ssm_device,
+                bundle.seq_len,
+                bundle.temperature,
             )
             return bundle
 
+    def load_model(self, symbol: str, force: bool = False) -> bool:
+        """Load available LGBM and/or SSM artifacts for `symbol`; returns True if any loaded."""
+        backend = self.config.model_backend.lower()
+        loaded_any = False
+
+        if backend in ("auto", "lgbm", "ensemble"):
+            if self.load_lgbm_model(symbol, force=force) is not None:
+                loaded_any = True
+        if backend in ("auto", "ssm", "ensemble"):
+            if self.load_ssm_model(symbol, force=force) is not None:
+                loaded_any = True
+
+        return loaded_any
+
     def preload_models(self) -> None:
-        """Warm-load all available symbol artifacts into RAM on startup."""
         for sym in self.target_symbols:
             try:
-                bundle = self.load_model(sym, force=True)
-                if bundle is None:
+                if not self.load_model(sym, force=True):
                     logger.warning(
-                        "No trained model found for %s in %s. Run pipeline/train_model.py first.",
+                        "No trained model found for %s in %s. Run pipeline/train_model.py or pipeline/train_ssm.py.",
                         sym,
                         self.config.model_dir,
                     )
             except Exception as exc:
-                logger.error("Failed loading model artifact for %s: %s", sym, exc)
+                logger.error("Failed loading model artifact(s) for %s: %s", sym, exc)
 
     # ------------------------------------------------------------------
-    # 2. Feature Assembly & Vector Alignment
+    # 2. Backend Inference Helpers (LightGBM + PyTorch SSM)
     # ------------------------------------------------------------------
 
     def _get_feature_builder(self) -> FeatureBuilderFn:
         if self._feature_builder_fn is not None:
             return self._feature_builder_fn
-        try:
-            from pipeline.feature_builder import build_live_feature_row
-        except ImportError as exc:
-            raise ImportError(
-                "No `feature_builder_fn` provided and `pipeline.feature_builder.build_live_feature_row` "
-                "could not be imported."
-            ) from exc
+        from pipeline.feature_builder import build_live_feature_row
+
         self._feature_builder_fn = build_live_feature_row
         return self._feature_builder_fn
 
     def _fetch_sentiment_features(self, symbol: str, as_of: datetime) -> dict[str, float]:
         if self.sentiment_scorer is not None:
             return self.sentiment_scorer.get_live_sentiment_features(symbol, as_of=as_of)
-
-        events_df = self.storage.get_sentiment_window(
-            symbol=symbol,
-            as_of=as_of,
-            lookback_minutes=960,
-        )
+        events_df = self.storage.get_sentiment_window(symbol=symbol, as_of=as_of, lookback_minutes=960)
         return compute_decayed_sentiment_features(events_df=events_df, as_of=as_of)
 
     @staticmethod
-    def _align_feature_frame(
-        feature_dict: dict[str, float],
-        bundle: _LoadedBundle,
-    ) -> pd.DataFrame:
-        """Construct a 1-row DataFrame matching exact training column order."""
+    def _align_lgbm_frame(feature_dict: dict[str, float], bundle: _LoadedLGBMBundle) -> pd.DataFrame:
         row: dict[str, float] = {}
-        missing_cols: list[str] = []
-
         for col in bundle.feature_columns:
             val = feature_dict.get(col, np.nan)
             if val is None or (isinstance(val, float) and (np.isnan(val) or np.isinf(val))):
-                missing_cols.append(col)
                 row[col] = bundle.feature_medians.get(col, np.nan)
             else:
                 row[col] = float(val)
-
-        if missing_cols:
-            logger.debug(
-                "Aligned feature vector had %d missing/NaN entries (first 5: %s)",
-                len(missing_cols),
-                missing_cols[:5],
-            )
-
         return pd.DataFrame([row], columns=bundle.feature_columns, dtype=np.float64)
 
+    def _predict_lgbm(
+        self,
+        bundle: _LoadedLGBMBundle,
+        target_bars: pd.DataFrame,
+        bench_bars: dict[str, pd.DataFrame],
+        sentiment_feats: dict[str, float],
+        social_df: pd.DataFrame,
+        dossier: Optional[dict[str, Any]],
+        as_of: datetime,
+    ) -> tuple[tuple[float, float, float], pd.DataFrame]:
+        builder = self._get_feature_builder()
+        raw_features = builder(target_bars, bench_bars, sentiment_feats, social_df, dossier, as_of)
+        x_frame = self._align_lgbm_frame(raw_features, bundle)
+
+        with self._lock:
+            probs = bundle.model.predict_proba(x_frame)[0]
+
+        p_down = float(probs[bundle.class_index_map["DOWN"]])
+        p_flat = float(probs[bundle.class_index_map["FLAT"]])
+        p_up = float(probs[bundle.class_index_map["UP"]])
+        return (p_down, p_flat, p_up), x_frame
+
+    def _predict_ssm(
+        self,
+        bundle: _LoadedSSMBundle,
+        symbol: str,
+        target_bars: pd.DataFrame,
+        bench_bars: dict[str, pd.DataFrame],
+        social_df: pd.DataFrame,
+        dossier: Optional[dict[str, Any]],
+        as_of: datetime,
+    ) -> tuple[tuple[float, float, float], str]:
+        """Run System 1 Transformer-SSM forward pass + fast last-step saliency driver."""
+        # Pull raw sentiment events covering the full sequence window + decay tail.
+        window_minutes = bundle.seq_len * self.config.bar_duration_minutes + 960
+        sent_events_df = self.storage.get_sentiment_window(
+            symbol=symbol,
+            as_of=as_of,
+            lookback_minutes=window_minutes,
+        )
+        dossiers_df = (
+            pd.DataFrame([{"generated_at": dossier["generated_at"], "macro_bias": dossier["macro_bias"]}])
+            if dossier is not None
+            else None
+        )
+
+        win_df = build_live_feature_window(
+            target_bars=target_bars,
+            benchmark_bars=bench_bars,
+            sentiment_df=sent_events_df,
+            social_df=social_df,
+            dossiers_df=dossiers_df,
+            seq_len=bundle.seq_len,
+            config=self.feature_config,
+        )
+
+        # Align columns to checkpoint order and standardize with training stats.
+        aligned = np.empty((bundle.seq_len, len(bundle.feature_columns)), dtype=np.float64)
+        for idx, col in enumerate(bundle.feature_columns):
+            if col in win_df.columns:
+                aligned[:, idx] = win_df[col].to_numpy(dtype=np.float64)
+            else:
+                aligned[:, idx] = bundle.feature_means[idx]
+
+        nan_mask = ~np.isfinite(aligned)
+        if nan_mask.any():
+            aligned = np.where(nan_mask, bundle.feature_means[None, :], aligned)
+
+        normed = np.clip(
+            (aligned - bundle.feature_means[None, :]) / bundle.feature_stds[None, :],
+            -8.0,
+            8.0,
+        ).astype(np.float32)
+
+        x_tensor = torch.from_numpy(normed).unsqueeze(0).to(bundle.device)
+
+        with self._lock, torch.inference_mode():
+            logits = bundle.model(x_tensor)
+            scaled = logits.float() / bundle.temperature
+            probs = torch.softmax(scaled, dim=-1)[0].cpu().numpy()
+
+        p_down = float(probs[bundle.class_index_map["DOWN"]])
+        p_flat = float(probs[bundle.class_index_map["FLAT"]])
+        p_up = float(probs[bundle.class_index_map["UP"]])
+
+        # Fast top-driver attribution from standardized last-bar feature magnitude.
+        last_z = normed[-1]
+        top_k = max(1, int(self.config.top_drivers_count))
+        top_idx = np.argsort(np.abs(last_z))[::-1][:top_k]
+        driver_str = ", ".join(
+            f"{bundle.feature_columns[i]} (z={last_z[i]:+.1f})"
+            for i in top_idx
+            if abs(last_z[i]) > 0.1
+        ) or "n/a"
+
+        return (p_down, p_flat, p_up), driver_str
+
     # ------------------------------------------------------------------
-    # 3. Confidence Gating & Fast TreeSHAP Attribution
+    # 3. Confidence Gating & TreeSHAP Attribution
     # ------------------------------------------------------------------
 
-    def _classify_confidence(
-        self,
-        p_up: float,
-        p_flat: float,
-        p_down: float,
-    ) -> tuple[str, str]:
-        """Map calibrated probabilities to `(predicted_class, confidence_tier)`."""
+    def _classify_confidence(self, p_up: float, p_flat: float, p_down: float) -> tuple[str, str]:
         cfg = self.config
         best_dir_prob = max(p_up, p_down)
         best_dir_class = "UP" if p_up >= p_down else "DOWN"
         margin = abs(p_up - p_down)
 
-        # Stay neutral when FLAT leads, confidence is below floor, or UP/DOWN are tied.
         if (
             p_flat >= best_dir_prob
             or best_dir_prob < cfg.moderate_confidence_threshold
@@ -314,10 +475,7 @@ class FiveMinutePredictor:
 
     @staticmethod
     def _extract_lgbm_boosters(model: Any) -> list[Any]:
-        """Unwrap LightGBM Booster(s) from CalibratedClassifierCV or LGBMClassifier."""
         boosters: list[Any] = []
-
-        # CalibratedClassifierCV holds a list of fold `_CalibratedClassifier` wrappers.
         cal_list = getattr(model, "calibrated_classifiers_", None)
         if cal_list:
             for cal in cal_list:
@@ -326,20 +484,17 @@ class FiveMinutePredictor:
                 if booster is not None:
                     boosters.append(booster)
             return boosters
-
-        # Direct LGBMClassifier or Pipeline ending in LGBMClassifier.
         direct_booster = getattr(model, "booster_", None)
         if direct_booster is not None:
             boosters.append(direct_booster)
         return boosters
 
-    def _compute_top_driver(
+    def _compute_lgbm_driver(
         self,
-        bundle: _LoadedBundle,
+        bundle: _LoadedLGBMBundle,
         x_frame: pd.DataFrame,
         target_class_idx: int,
     ) -> str:
-        """Compute top contributing feature(s) in ~1-3ms via LightGBM pred_contrib."""
         n_features = len(bundle.feature_columns)
         n_classes = len(bundle.class_index_map)
         boosters = self._extract_lgbm_boosters(bundle.model)
@@ -348,16 +503,12 @@ class FiveMinutePredictor:
             contrib_rows: list[np.ndarray] = []
             for booster in boosters:
                 try:
-                    raw = booster.predict(x_frame, pred_contrib=True)
-                    arr = np.asarray(raw, dtype=np.float64)
-
+                    arr = np.asarray(booster.predict(x_frame, pred_contrib=True), dtype=np.float64)
                     if arr.ndim == 2 and arr.shape[1] == n_classes * (n_features + 1):
                         arr = arr.reshape(arr.shape[0], n_classes, n_features + 1)
                         contrib_rows.append(arr[0, target_class_idx, :n_features])
                     elif arr.ndim == 3 and arr.shape[1] == n_classes:
                         contrib_rows.append(arr[0, target_class_idx, :n_features])
-                    elif arr.ndim == 2 and arr.shape[1] == n_features + 1:
-                        contrib_rows.append(arr[0, :n_features])
                 except Exception:
                     continue
 
@@ -373,22 +524,10 @@ class FiveMinutePredictor:
                 if parts:
                     return ", ".join(parts)
 
-        # Fallback: highest-importance non-zero feature present in the current row.
-        if bundle.feature_importances:
-            ranked = sorted(
-                bundle.feature_importances.items(),
-                key=lambda kv: kv[1],
-                reverse=True,
-            )
-            for name, _ in ranked:
-                if name in x_frame.columns and pd.notna(x_frame.at[0, name]):
-                    val = float(x_frame.at[0, name])
-                    return f"{name}={val:+.3f}"
-
         return "n/a"
 
     # ------------------------------------------------------------------
-    # 4. Synchronous Inference & Async Bar-Close Entry Point
+    # 4. Unified Inference Entry Point
     # ------------------------------------------------------------------
 
     def predict_bar(
@@ -397,33 +536,29 @@ class FiveMinutePredictor:
         bar_ts: datetime,
         persist: bool = True,
     ) -> Optional[dict[str, Any]]:
-        """Run one synchronous 5m calibrated prediction for `symbol` at `bar_ts`."""
         sym = symbol.upper()
         started = time.perf_counter()
+        backend = self.config.model_backend.lower()
 
-        bundle = (
+        if self.config.auto_reload_models:
             self.load_model(sym, force=False)
-            if self.config.auto_reload_models
-            else self._bundles.get(sym)
-        )
-        if bundle is None:
-            logger.warning(
-                "Skipping prediction for %s @ %s: no trained model artifact available.",
-                sym,
-                bar_ts,
-            )
+
+        lgbm_bundle = self._lgbm_bundles.get(sym) if backend in ("auto", "lgbm", "ensemble") else None
+        ssm_bundle = self._ssm_bundles.get(sym) if backend in ("auto", "ssm", "ensemble") else None
+
+        if lgbm_bundle is None and ssm_bundle is None:
+            logger.warning("Skipping prediction for %s @ %s: no trained model artifact available.", sym, bar_ts)
             return None
 
         bar_start_utc = _ensure_utc(bar_ts)
-        # All inputs observed up to the close of this 5-minute candle are strictly causal.
         as_of = bar_start_utc + timedelta(minutes=self.config.bar_duration_minutes)
 
-        target_bars = self.storage.get_recent_bars(sym, limit=self.config.bars_lookback)
+        # Ensure we pull enough bars for both technical warm-up and SSM sequence length.
+        needed_bars = max(self.config.bars_lookback, (ssm_bundle.seq_len + 40) if ssm_bundle else 0)
+        target_bars = self.storage.get_recent_bars(sym, limit=needed_bars)
         if target_bars.empty:
-            logger.warning("Skipping prediction for %s: no 5m bars stored in DuckDB.", sym)
             return None
 
-        # Ensure we do not include any bar starting after `bar_start_utc`.
         target_bars["ts"] = pd.to_datetime(target_bars["ts"], utc=True)
         target_bars = target_bars.loc[target_bars["ts"] <= pd.Timestamp(bar_start_utc)]
         if target_bars.empty:
@@ -434,52 +569,61 @@ class FiveMinutePredictor:
             b_sym = bench.upper()
             if b_sym == sym:
                 continue
-            b_df = self.storage.get_recent_bars(b_sym, limit=self.config.bars_lookback)
+            b_df = self.storage.get_recent_bars(b_sym, limit=needed_bars)
             if not b_df.empty:
                 b_df["ts"] = pd.to_datetime(b_df["ts"], utc=True)
                 b_df = b_df.loc[b_df["ts"] <= pd.Timestamp(bar_start_utc)]
             bench_bars[b_sym] = b_df
 
-        sentiment_feats = self._fetch_sentiment_features(sym, as_of=as_of)
         social_df = self.storage.get_latest_social_metrics(
-            sym,
-            as_of=as_of,
-            lookback_hours=self.config.social_lookback_hours,
+            sym, as_of=as_of, lookback_hours=self.config.social_lookback_hours
         )
         dossier = self.storage.get_latest_dossier(sym, as_of=as_of)
 
-        builder = self._get_feature_builder()
-        raw_features = builder(
-            target_bars,
-            bench_bars,
-            sentiment_feats,
-            social_df,
-            dossier,
-            as_of,
-        )
-        x_frame = self._align_feature_frame(raw_features, bundle)
+        lgbm_probs: Optional[tuple[float, float, float]] = None
+        lgbm_x_frame: Optional[pd.DataFrame] = None
+        ssm_probs: Optional[tuple[float, float, float]] = None
+        ssm_driver = "n/a"
 
-        with self._lock:
-            probs = bundle.model.predict_proba(x_frame)[0]
+        if lgbm_bundle is not None:
+            sentiment_feats = self._fetch_sentiment_features(sym, as_of=as_of)
+            lgbm_probs, lgbm_x_frame = self._predict_lgbm(
+                lgbm_bundle, target_bars, bench_bars, sentiment_feats, social_df, dossier, as_of
+            )
 
-        p_down = float(probs[bundle.class_index_map["DOWN"]])
-        p_flat = float(probs[bundle.class_index_map["FLAT"]])
-        p_up = float(probs[bundle.class_index_map["UP"]])
+        if ssm_bundle is not None:
+            ssm_probs, ssm_driver = self._predict_ssm(
+                ssm_bundle, sym, target_bars, bench_bars, social_df, dossier, as_of
+            )
 
-        # Normalize minor floating-point drift so displayed probabilities sum to 1.0.
+        # Blend or select probabilities
+        if lgbm_probs is not None and ssm_probs is not None:
+            w_ssm = max(0.0, min(1.0, float(self.config.ensemble_ssm_weight)))
+            w_lgbm = 1.0 - w_ssm
+            p_down = w_lgbm * lgbm_probs[0] + w_ssm * ssm_probs[0]
+            p_flat = w_lgbm * lgbm_probs[1] + w_ssm * ssm_probs[1]
+            p_up = w_lgbm * lgbm_probs[2] + w_ssm * ssm_probs[2]
+            model_version = f"ens({lgbm_bundle.model_version}+{ssm_bundle.model_version})"
+        elif ssm_probs is not None:
+            p_down, p_flat, p_up = ssm_probs
+            model_version = ssm_bundle.model_version  # type: ignore[union-attr]
+        else:
+            p_down, p_flat, p_up = lgbm_probs  # type: ignore[misc]
+            model_version = lgbm_bundle.model_version  # type: ignore[union-attr]
+
         total_p = p_down + p_flat + p_up
         if total_p > 0:
             p_down, p_flat, p_up = p_down / total_p, p_flat / total_p, p_up / total_p
 
         predicted_class, confidence_tier = self._classify_confidence(p_up, p_flat, p_down)
-        driver_class = predicted_class if predicted_class != "FLAT" else (
-            "UP" if p_up >= p_down else "DOWN"
-        )
-        top_driver = self._compute_top_driver(
-            bundle=bundle,
-            x_frame=x_frame,
-            target_class_idx=bundle.class_index_map[driver_class],
-        )
+        driver_class = predicted_class if predicted_class != "FLAT" else ("UP" if p_up >= p_down else "DOWN")
+
+        if lgbm_bundle is not None and lgbm_x_frame is not None:
+            top_driver = self._compute_lgbm_driver(
+                lgbm_bundle, lgbm_x_frame, lgbm_bundle.class_index_map[driver_class]
+            )
+        else:
+            top_driver = ssm_driver
 
         predicted_at = _utc_now()
         latency_ms = (time.perf_counter() - started) * 1000.0
@@ -493,7 +637,7 @@ class FiveMinutePredictor:
                 p_down=p_down,
                 predicted_class=predicted_class,
                 confidence_tier=confidence_tier,
-                model_version=bundle.model_version,
+                model_version=model_version,
                 top_driver=top_driver,
                 predicted_at=predicted_at,
             )
@@ -508,14 +652,13 @@ class FiveMinutePredictor:
             "predicted_class": predicted_class,
             "confidence_tier": confidence_tier,
             "top_driver": top_driver,
-            "model_version": bundle.model_version,
+            "model_version": model_version,
             "latency_ms": round(latency_ms, 2),
             "macro_bias": float(dossier["macro_bias"]) if dossier else 0.0,
         }
 
         logger.info(
-            "5m Prediction | %s @ %s | %s [%s] | Up=%.1f%% Flat=%.1f%% Down=%.1f%% | "
-            "Driver: %s | %.1fms",
+            "5m Prediction | %s @ %s | %s [%s] | Up=%.1f%% Flat=%.1f%% Down=%.1f%% | %s | %.1fms",
             sym,
             bar_start_utc.strftime("%H:%M UTC"),
             predicted_class,
@@ -523,7 +666,7 @@ class FiveMinutePredictor:
             p_up * 100.0,
             p_flat * 100.0,
             p_down * 100.0,
-            top_driver,
+            model_version,
             latency_ms,
         )
         return result
@@ -533,14 +676,11 @@ class FiveMinutePredictor:
         symbol: str,
         bar_dict: dict[str, Any],
     ) -> Optional[dict[str, Any]]:
-        """Async callback wired directly into `MarketFeedManager(on_bar_close=...)`."""
         sym = symbol.upper()
-        # Only score target stocks; benchmark closes (SPY/QQQ) only update DuckDB.
         if sym not in self.target_symbols:
             return None
 
-        bar_ts = bar_dict["ts"]
-        result = await asyncio.to_thread(self.predict_bar, sym, bar_ts, True)
+        result = await asyncio.to_thread(self.predict_bar, sym, bar_dict["ts"], True)
         if result is None:
             return None
 
@@ -553,102 +693,3 @@ class FiveMinutePredictor:
                 logger.exception("on_prediction callback failed for %s: %s", sym, exc)
 
         return result
-
-
-# ----------------------------------------------------------------------
-# Quick Local Smoke Test (Run directly inside PyCharm)
-# ----------------------------------------------------------------------
-
-if __name__ == "__main__":
-    from lightgbm import LGBMClassifier
-    from sklearn.calibration import CalibratedClassifierCV
-
-    logging.basicConfig(level=logging.INFO)
-
-    test_dir = Path("data/store_smoke_test")
-    models_dir = test_dir / "models"
-    models_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. Build a tiny synthetic calibrated LightGBM artifact to verify inference + TreeSHAP.
-    rng = np.random.default_rng(42)
-    feat_cols = ["ret_5m", "vwap_dist_pct", "sent_decay_15m", "macro_bias"]
-    X_syn = pd.DataFrame(rng.normal(0.0, 1.0, size=(240, len(feat_cols))), columns=feat_cols)
-    score = 0.9 * X_syn["sent_decay_15m"] + 0.6 * X_syn["vwap_dist_pct"] + rng.normal(0, 0.5, 240)
-    y_syn = np.where(score > 0.5, 1, np.where(score < -0.5, -1, 0))
-
-    base = LGBMClassifier(
-        n_estimators=30,
-        learning_rate=0.05,
-        num_leaves=15,
-        random_state=42,
-        verbose=-1,
-    )
-    cal = CalibratedClassifierCV(estimator=base, method="sigmoid", cv=3)
-    cal.fit(X_syn, y_syn)
-
-    artifact_path = models_dir / "nvda_lgbm_5m.joblib"
-    joblib.dump(
-        {
-            "model": cal,
-            "feature_columns": feat_cols,
-            "class_mapping": {-1: "DOWN", 0: "FLAT", 1: "UP"},
-            "model_version": "smoke_v1",
-            "trained_at": _utc_now().isoformat(),
-        },
-        artifact_path,
-    )
-
-    # 2. Run timed end-to-end prediction against StorageManager.
-    def _dummy_builder(bars, bench, sent, social, dossier, as_of):
-        last = bars.iloc[-1]
-        vwap = float(last["vwap"]) if pd.notna(last["vwap"]) else float(last["close"])
-        return {
-            "ret_5m": (float(last["close"]) - float(last["open"])) / float(last["open"]),
-            "vwap_dist_pct": (float(last["close"]) - vwap) / vwap,
-            "sent_decay_15m": float(sent.get("sent_decay_15m", 0.65)),
-            "macro_bias": float(dossier["macro_bias"]) if dossier else 0.35,
-        }
-
-    with StorageManager(
-        duckdb_path=test_dir / "predictor_test.duckdb",
-        lancedb_dir=test_dir / "predictor_lancedb",
-        embedding_dim=4,
-    ) as store:
-        now = _utc_now().replace(second=0, microsecond=0)
-        bar_ts = now - timedelta(minutes=5)
-        store.upsert_bars_5m(
-            pd.DataFrame(
-                [
-                    {
-                        "symbol": "NVDA",
-                        "ts": bar_ts,
-                        "open": 141.00,
-                        "high": 142.10,
-                        "low": 140.90,
-                        "close": 141.95,
-                        "volume": 380_000,
-                        "vwap": 141.40,
-                        "trade_count": 2900,
-                    }
-                ]
-            )
-        )
-        store.save_dossier_snapshot(
-            symbol="NVDA",
-            macro_bias=0.45,
-            summary_md="Strong guidance momentum.",
-            catalysts=["Data center demand"],
-            risks=["Export controls"],
-            model_name="qwen3:14b",
-            generated_at=bar_ts,
-        )
-
-        predictor = FiveMinutePredictor(
-            storage=store,
-            target_symbols=["NVDA"],
-            config=PredictorConfig(model_dir=models_dir),
-            feature_builder_fn=_dummy_builder,
-        )
-        pred = predictor.predict_bar("NVDA", bar_ts=bar_ts, persist=True)
-        print("Prediction output:", pred)
-        print("Stored in DuckDB:\n", store.get_recent_predictions("NVDA", limit=5))
